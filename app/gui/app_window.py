@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 import threading
 import tkinter as tk
+import uuid
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext
@@ -39,8 +40,12 @@ from app.duplicates import (
     resumo_duplicatas,
 )
 from app.gui.categorias_dialog import CategoriasDialog
+from app.gui.consumo_sem_nota_dialog import ConsumoSemNotaDialog
+from app.gui.diarias_panel import PainelDiarias
+from app.models.diaria import parse_data_usuario
 from app.gui.ia_conversa_dialog import IaConversaDialog
-from app.gui.menu_barra import EntradaMenuBarra, criar_barra_menu_ctk
+from app.gui.menu_barra import EntradaMenuBarra, MenuContextoCtk, criar_barra_menu_ctk
+from app.gui.pdf_paginas_dialog import PdfPaginasDialog
 from app.gui.rdv_modelo_dialog import MapeamentoRdvDialog
 from app.gui.settings_dialog import SettingsDialog
 from app.reports.excel_export import PASTA_MODELO_RDV, _template_path, reload_mapeamento_rdv
@@ -90,6 +95,16 @@ from app.gui.tema import (
 from app.models.receipt import Receipt, ReceiptStatus
 from app.models.trip import Trip
 from app.ocr.extractor import extract_receipt
+from app.ocr.paginas_nota import (
+    carregar_pagina_nota,
+    contar_paginas_arquivo,
+    eh_pdf,
+    invalidar_cache_render,
+    paginas_efetivas,
+    rotacao_da_pagina,
+    rotulo_paginas,
+    definir_rotacao_pagina,
+)
 from app.projects import (
     abrir_pasta_no_explorer,
     atualizar_chave_projeto,
@@ -125,8 +140,13 @@ from app.settings import (
     resolver_modelo_gemini,
 )
 from app.storage import (
+    aplicar_paginas_usadas,
+    dividir_nota_pdf,
+    extrair_pagina_como_nota,
     format_brl,
+    irmaos_do_mesmo_pdf,
     move_receipt_to_excluded,
+    reunir_notas_do_pdf,
     restore_receipt_from_excluded,
     save_trip,
     sync_receipts_from_folder,
@@ -145,7 +165,13 @@ class App(ctk.CTk):
         super().__init__()
         self.title("Relatório de Despesas de Viagem")
         self.geometry("1280x800")
-        self.minsize(1000, 650)
+        self.minsize(900, 600)
+        self._ajuste_janela_apos: str | None = None
+        self._largura_notas_vista = 0
+        self._previa_suja = True
+        self._previa_ajuste_apos = None
+        self._canvas_previa_tam = (0, 0)
+        self.after(30, self._preparar_janela)
 
         self.config_data = apply_settings_to_config(load_config())
         self.confianca_minima = float(self.config_data.get("confianca_minima", 0.7))
@@ -158,6 +184,7 @@ class App(ctk.CTk):
         self._photo = None
         self._tk_photo = None
         self._preview_pil: Image.Image | None = None
+        self._preview_idx = 0  # índice na lista de páginas usadas da nota
         self._zoom = 1.0
         self._fit_zoom = 1.0
         self._disp_size = (1, 1)
@@ -180,11 +207,18 @@ class App(ctk.CTk):
         self._period_combo_map: dict[str, str] = {"Todos os meses": "todos"}
         self._dup_ids: set[str] = set()
         self._dup_grupos: dict[str, list[str]] = {}
+        self._ids_em_duplicata: set[str] = set()
+        self._so_duplicatas = tk.BooleanVar(value=False)
+        self._ultima_excluida_id: str | None = None
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind_all("<Delete>", self._on_tecla_delete)
         self.bind_all("<KP_Delete>", self._on_tecla_delete)
+        self.bind_all("<Control-z>", self._on_tecla_desfazer_exclusao)
+        self.bind_all("<Control-Z>", self._on_tecla_desfazer_exclusao)
+        self.bind_all("<Left>", self._on_tecla_pagina)
+        self.bind_all("<Right>", self._on_tecla_pagina)
         self.after(100, self._initial_load)
 
     # ---------- UI ----------
@@ -192,7 +226,34 @@ class App(ctk.CTk):
     def _build_ui(self) -> None:
         self._build_menu()
         self._build_project_bar()
+        self._build_rodape_janela()
         self._build_tabs()
+
+    def _build_rodape_janela(self) -> None:
+        """Faixa inferior: o usuário acompanha o que o programa está fazendo."""
+        rodape = ctk.CTkFrame(self, fg_color=COR_FUNDO_SECUNDARIO, corner_radius=0)
+        rodape.pack(fill="x", side="bottom")
+        self._rodape_janela = rodape
+        self.lbl_status_janela = ctk.CTkLabel(
+            rodape,
+            text="Pronto. Coloque as notas na pasta, atualize a lista e leia os dados.",
+            anchor="w",
+            justify="left",
+            wraplength=720,
+            font=FONT_INTERFACE,
+        )
+        self.lbl_status_janela.pack(side="left", fill="x", expand=True, padx=12, pady=6)
+        self.lbl_resumo_janela = ctk.CTkLabel(
+            rodape,
+            text="",
+            anchor="e",
+            font=FONT_DICA,
+            text_color=COR_TEXTO_SECUNDARIO,
+        )
+        self.lbl_resumo_janela.pack(side="right", padx=12)
+        self.progress_janela = ctk.CTkProgressBar(self, height=6)
+        self.progress_janela.pack(fill="x", side="bottom")
+        self.progress_janela.set(0)
 
     def _build_menu(self) -> None:
         self._barra_menu_frame, self._menus_ctk = criar_barra_menu_ctk(
@@ -230,10 +291,19 @@ class App(ctk.CTk):
     def _itens_menu_notas(self) -> list[EntradaMenuBarra]:
         return [
             EntradaMenuBarra("Atualizar lista de notas", self._scan_folder),
-            EntradaMenuBarra("Extrair notas pendentes", self._extract_pending),
-            EntradaMenuBarra("Reextrair nota selecionada", self._reextract_selected),
+            EntradaMenuBarra("Ler dados das notas", self._extract_pending),
+            EntradaMenuBarra("Ler de novo a nota selecionada", self._reextract_selected),
+            EntradaMenuBarra("Incluir consumo sem nota…", self._incluir_consumo_sem_nota),
+            EntradaMenuBarra.sep(),
+            EntradaMenuBarra("Páginas desta nota…", self._abrir_paginas_nota),
+            EntradaMenuBarra("Dividir PDF em várias notas…", self._abrir_dividir_pdf),
+            EntradaMenuBarra("Reunir notas deste PDF", self._reunir_pdf_selecionado),
             EntradaMenuBarra.sep(),
             EntradaMenuBarra("Ver conversa com a IA…", self._ver_conversa_ia),
+            EntradaMenuBarra.sep(),
+            EntradaMenuBarra("Ver notas excluídas", self._mostrar_excluidas),
+            EntradaMenuBarra("Restaurar nota selecionada", self._restore),
+            EntradaMenuBarra("Desfazer última exclusão", self._desfazer_ultima_exclusao),
         ]
 
     def _itens_menu_relatorio(self) -> list[EntradaMenuBarra]:
@@ -276,10 +346,18 @@ class App(ctk.CTk):
             **opcoes_combo_ctk(largura=520),
         )
         self.combo_projeto.pack(side="left", fill="x", expand=True, padx=4)
+        self.lbl_totais = ctk.CTkLabel(
+            conteudo,
+            text="Total: R$ 0,00",
+            anchor="e",
+            font=FONT_INTERFACE,
+            text_color=COR_TEXTO,
+        )
+        self.lbl_totais.pack(side="left", padx=(12, 8))
         ctk.CTkButton(
             conteudo,
-            text="Novo…",
-            width=90,
+            text="Novo projeto",
+            width=120,
             fg_color=COR_PRIMARIA,
             hover_color=COR_PRIMARIA_HOVER,
             command=self._dialog_novo_projeto,
@@ -294,22 +372,13 @@ class App(ctk.CTk):
         self.tabview.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         self.tabview.add("Dados do projeto")
         self.tabview.add("Notas e relatório")
+        self.tabview.add("Diárias de alimentação")
         self.tabview.add("Prévia visual")
         configurar_abas_tabview(self.tabview)
 
-        self.lbl_totais = ctk.CTkLabel(
-            self.tabview,
-            text="Total: R$ 0,00",
-            anchor="e",
-            font=FONT_INTERFACE,
-            text_color=COR_TEXTO,
-        )
-        # Mesma faixa das guias (sem bind — CTk bloqueia); alinhado à direita, ao lado das abas
-        self.lbl_totais.grid(row=1, rowspan=2, column=0, sticky="ne", padx=(0, 16), pady=(6, 0))
-        self.lbl_totais.lift()
-
         self._build_tab_dados(self.tabview.tab("Dados do projeto"))
         self._build_tab_notas(self.tabview.tab("Notas e relatório"))
+        self._build_tab_diarias(self.tabview.tab("Diárias de alimentação"))
         self._build_tab_previa(self.tabview.tab("Prévia visual"))
         self._last_tab = "Dados do projeto"
 
@@ -318,8 +387,12 @@ class App(ctk.CTk):
         aba.grid_rowconfigure(0, weight=1)
 
         wrap = ctk.CTkScrollableFrame(aba, fg_color="transparent")
-        wrap.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        wrap.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 0))
         wrap.grid_columnconfigure(1, weight=1)
+        self._dados_wrap = wrap
+        wrap.bind("<Configure>", self._ajustar_quebra_dados, add="+")
+        self._dados_aba = aba
+        aba.bind("<Configure>", self._ajustar_altura_dados, add="+")
 
         ctk.CTkLabel(
             wrap,
@@ -338,14 +411,14 @@ class App(ctk.CTk):
         for i, campo in enumerate(CAMPOS_CABECALHO, start=1):
             rotulo = ROTULOS_CABECALHO.get(campo, campo)
             ctk.CTkLabel(wrap, text=f"{rotulo}:", font=FONT_INTERFACE, anchor="e").grid(
-                row=i, column=0, sticky="e", padx=(0, 12), pady=6
+                row=i, column=0, sticky="e", padx=(0, 12), pady=3
             )
             entry = ctk.CTkEntry(
                 wrap,
                 placeholder_text=placeholders.get(campo),
                 **opcoes_campo_entrada_ctk(largura=420),
             )
-            entry.grid(row=i, column=1, sticky="ew", pady=6)
+            entry.grid(row=i, column=1, sticky="ew", pady=3)
             self._widgets_cabecalho[campo] = entry
 
         row_obs = 1 + len(CAMPOS_CABECALHO)
@@ -420,8 +493,9 @@ class App(ctk.CTk):
         )
         self.lbl_pasta_projeto.grid(row=row_ass + 1, column=1, sticky="ew", pady=(12, 6))
 
-        acoes = ctk.CTkFrame(wrap, fg_color="transparent")
-        acoes.grid(row=row_ass + 2, column=0, columnspan=2, sticky="w", pady=(16, 8))
+        acoes = ctk.CTkFrame(aba, fg_color="transparent")
+        self._dados_acoes = acoes
+        acoes.grid(row=1, column=0, sticky="ew", padx=16, pady=(8, 10))
         ctk.CTkButton(
             acoes,
             text="Salvar dados",
@@ -459,45 +533,152 @@ class App(ctk.CTk):
 
         # Esquerda: lista
         left = ctk.CTkFrame(self.notas_paned)
-        left.grid_rowconfigure(6, weight=1)
+        left.grid_rowconfigure(8, weight=1)
         left.grid_columnconfigure(0, weight=1)
 
         btns = ctk.CTkFrame(left, fg_color="transparent")
+        self.btns_lista = btns
+        self._lista_botoes_estreitos: bool | None = None
         btns.grid(row=0, column=0, sticky="ew", padx=4, pady=4)
-        ctk.CTkButton(btns, text="Pasta…", width=70, command=self._abrir_pasta_notas).pack(side="left", padx=2)
-        ctk.CTkButton(btns, text="Escanear", width=70, command=self._scan_folder).pack(side="left", padx=2)
-        ctk.CTkButton(btns, text="Extrair", width=70, command=self._extract_pending).pack(side="left", padx=2)
-
-        self.lbl_motor = ctk.CTkLabel(
-            left, text="", anchor="w", text_color=COR_TEXTO_SECUNDARIO, font=FONT_DICA
+        btns.grid_columnconfigure((0, 1, 2), weight=1)
+        self.btn_pasta_notas = ctk.CTkButton(
+            btns, text="1. Abrir pasta", command=self._abrir_pasta_notas
         )
-        self.lbl_motor.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 2))
+        self.btn_pasta_notas.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
+        self.btn_escanear = ctk.CTkButton(
+            btns, text="2. Atualizar lista", command=self._scan_folder
+        )
+        self.btn_escanear.grid(row=0, column=1, sticky="ew", padx=2, pady=2)
+        self.btn_extrair = ctk.CTkButton(
+            btns,
+            text="3. Ler dados",
+            fg_color=COR_PRIMARIA,
+            hover_color=COR_PRIMARIA_HOVER,
+            command=self._extract_pending,
+        )
+        self.btn_extrair.grid(row=0, column=2, sticky="ew", padx=2, pady=2)
+        cabeca_lista = ctk.CTkFrame(left, fg_color="transparent")
+        cabeca_lista.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 6))
+        cabeca_lista.grid_columnconfigure(0, weight=1)
+        cabeca_lista.bind("<Configure>", self._ajustar_textos_lista, add="+")
+        self.lbl_dica_lista = ctk.CTkLabel(
+            cabeca_lista,
+            text="Coloque fotos e PDFs na pasta, atualize a lista e leia os dados. Sem nota, use «Incluir consumo sem nota». Botão direito abre as ações.",
+            anchor="w",
+            justify="left",
+            wraplength=240,
+            text_color=COR_TEXTO_SECUNDARIO,
+            font=FONT_DICA,
+        )
+        self.lbl_dica_lista.grid(row=0, column=0, sticky="ew")
+        self.lbl_motor = ctk.CTkLabel(
+            cabeca_lista,
+            text="",
+            anchor="w",
+            justify="left",
+            wraplength=240,
+            text_color=COR_TEXTO_SECUNDARIO,
+            font=FONT_DICA,
+        )
+        self.lbl_motor.grid(row=1, column=0, sticky="ew", pady=(2, 0))
 
-        scope = ctk.CTkFrame(left, fg_color="transparent")
-        scope.grid(row=2, column=0, sticky="ew", padx=4, pady=2)
+        scope = ctk.CTkFrame(left, fg_color=COR_FUNDO_SECUNDARIO, corner_radius=8)
+        self.scope_lista = scope
+        self._escopo_estreito: bool | None = None
+        scope.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 6))
+        scope.grid_columnconfigure(0, weight=1)
+        self.scope_linha = ctk.CTkFrame(scope, fg_color="transparent")
+        self.scope_linha.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 2))
+        opcoes_radio = {
+            "font": FONT_INTERFACE,
+            "radiobutton_width": 18,
+            "radiobutton_height": 18,
+            "border_width_unchecked": 2,
+        }
         self.radio_scope_ativas = ctk.CTkRadioButton(
-            scope,
-            text="Ativas (0)",
+            self.scope_linha,
+            text="No relatório (0)",
             variable=self._list_scope,
             value="ativas",
             command=self._on_scope_change,
-            font=FONT_INTERFACE,
+            **opcoes_radio,
         )
-        self.radio_scope_ativas.pack(side="left", padx=(4, 12))
+        self.radio_scope_ativas.pack(side="left", padx=(0, 18))
         self.radio_scope_excluidas = ctk.CTkRadioButton(
-            scope,
+            self.scope_linha,
             text="Excluídas (0)",
             variable=self._list_scope,
             value="excluidas",
             command=self._on_scope_change,
-            font=FONT_INTERFACE,
+            **opcoes_radio,
         )
-        self.radio_scope_excluidas.pack(side="left", padx=4)
+        self.radio_scope_excluidas.pack(side="left")
+
+        self.chk_so_duplicatas = ctk.CTkCheckBox(
+            scope,
+            text="Mostrar só notas repetidas",
+            variable=self._so_duplicatas,
+            command=self._on_scope_change,
+            font=FONT_INTERFACE,
+            checkbox_width=18,
+            checkbox_height=18,
+            border_width=2,
+        )
+        self.chk_so_duplicatas.grid(row=1, column=0, sticky="w", padx=10, pady=(2, 8))
+
+        self.btn_consumo_sem_nota = ctk.CTkButton(
+            left,
+            text="Incluir consumo sem nota",
+            command=self._incluir_consumo_sem_nota,
+        )
+        self.btn_consumo_sem_nota.grid(row=3, column=0, sticky="ew", padx=8, pady=(0, 6))
+
+        self.banner_duplicatas = ctk.CTkFrame(left, fg_color=COR_NOTA_BG_DUPLICATA, corner_radius=8)
+        self.banner_duplicatas.grid(row=7, column=0, sticky="ew", padx=4, pady=(0, 4))
+        self.lbl_banner_duplicatas = ctk.CTkLabel(
+            self.banner_duplicatas,
+            text="",
+            anchor="w",
+            justify="left",
+            wraplength=280,
+            font=FONT_DICA,
+            text_color=COR_NOTA_DUPLICATA,
+        )
+        self.lbl_banner_duplicatas.pack(fill="x", padx=8, pady=6)
+        self.banner_duplicatas.grid_remove()
+
+        self.banner_exclusao = ctk.CTkFrame(left, fg_color=COR_NOTA_BG_SEM_DATA, corner_radius=8)
+        self.banner_exclusao.grid(row=6, column=0, sticky="ew", padx=4, pady=(0, 4))
+        self.lbl_banner_exclusao = ctk.CTkLabel(
+            self.banner_exclusao,
+            text="",
+            anchor="w",
+            justify="left",
+            wraplength=280,
+            font=FONT_DICA,
+        )
+        self.lbl_banner_exclusao.pack(fill="x", padx=8, pady=(6, 2))
+        acoes_excl = ctk.CTkFrame(self.banner_exclusao, fg_color="transparent")
+        acoes_excl.pack(fill="x", padx=6, pady=(0, 6))
+        ctk.CTkButton(
+            acoes_excl,
+            text="Desfazer exclusão",
+            width=140,
+            fg_color=COR_SUCESSO,
+            command=self._desfazer_ultima_exclusao,
+        ).pack(side="left", padx=2)
+        ctk.CTkButton(
+            acoes_excl,
+            text="Ver notas excluídas",
+            width=150,
+            command=self._mostrar_excluidas,
+        ).pack(side="left", padx=2)
+        self.banner_exclusao.grid_remove()
 
         periodo_bar = ctk.CTkFrame(left, fg_color="transparent")
-        periodo_bar.grid(row=3, column=0, sticky="ew", padx=4, pady=2)
+        periodo_bar.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 4))
         periodo_bar.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(periodo_bar, text="Mês:", font=FONT_INTERFACE).grid(row=0, column=0, sticky="w", padx=(4, 6))
+        ctk.CTkLabel(periodo_bar, text="Mês:", font=FONT_INTERFACE).grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.combo_periodo_notas = ctk.CTkComboBox(
             periodo_bar,
             values=["Todos os meses"],
@@ -508,38 +689,59 @@ class App(ctk.CTk):
         self.combo_periodo_notas.grid(row=0, column=1, sticky="ew")
 
         filt = ctk.CTkFrame(left, fg_color="transparent")
-        filt.grid(row=4, column=0, sticky="ew", padx=4, pady=2)
-        ctk.CTkLabel(filt, text="Agrupar:").pack(side="left")
-        for label, val in [("Todos", "todos"), ("Categoria", "categoria"), ("Data", "data")]:
-            ctk.CTkRadioButton(
-                filt, text=label, variable=self._group_mode, value=val, command=self._refresh_list
-            ).pack(side="left", padx=4)
+        self.filt_agrupar = filt
+        self._agrupar_estreito: bool | None = None
+        filt.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 6))
+        self.lbl_agrupar = ctk.CTkLabel(filt, text="Agrupar:", font=FONT_INTERFACE)
+        self.lbl_agrupar.grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self._radios_agrupar = []
+        for i, (label, val) in enumerate([("Todos", "todos"), ("Categoria", "categoria"), ("Data", "data")]):
+            radio = ctk.CTkRadioButton(
+                filt,
+                text=label,
+                variable=self._group_mode,
+                value=val,
+                command=self._refresh_list,
+                font=FONT_INTERFACE,
+                radiobutton_width=18,
+                radiobutton_height=18,
+                border_width_unchecked=2,
+            )
+            radio.grid(row=0, column=i + 1, sticky="w", padx=(0, 12))
+            self._radios_agrupar.append(radio)
 
         legenda = ctk.CTkFrame(left, fg_color="transparent")
-        legenda.grid(row=5, column=0, sticky="ew", padx=6, pady=(0, 2))
-        for texto, cor in (
+        legenda.grid(row=9, column=0, sticky="ew", padx=6, pady=(0, 4))
+        itens_legenda = (
             ("Sem extrair", COR_NOTA_SEM_EXTRAIR),
             ("Erro", COR_NOTA_ERRO),
             ("Sem valor", COR_NOTA_SEM_VALOR),
             ("A verificar", COR_NOTA_A_VERIFICAR),
             ("OK", COR_NOTA_VERIFICADA),
-            ("Duplicata", COR_NOTA_DUPLICATA),
-        ):
+            ("Repetida", COR_NOTA_DUPLICATA),
+        )
+        for i, (texto, cor) in enumerate(itens_legenda):
+            linha = 0 if i < 3 else 1
+            coluna = (i if i < 3 else i - 3) * 2
             chip = ctk.CTkFrame(legenda, fg_color=cor, width=10, height=10, corner_radius=3)
-            chip.pack(side="left", padx=(0, 3))
-            chip.pack_propagate(False)
-            ctk.CTkLabel(legenda, text=texto, font=FONT_DICA, text_color=COR_TEXTO_SECUNDARIO).pack(
-                side="left", padx=(0, 8)
+            chip.grid(row=linha, column=coluna, padx=(2, 3), pady=1, sticky="w")
+            chip.grid_propagate(False)
+            ctk.CTkLabel(legenda, text=texto, font=FONT_DICA, text_color=COR_TEXTO_SECUNDARIO).grid(
+                row=linha, column=coluna + 1, padx=(0, 8), pady=1, sticky="w"
             )
 
         self.list_frame = ctk.CTkScrollableFrame(left)
-        self.list_frame.grid(row=6, column=0, sticky="nsew", padx=4, pady=4)
+        self.list_frame.grid(row=8, column=0, sticky="nsew", padx=4, pady=4)
+        self._menu_contexto_notas: MenuContextoCtk | None = None
+        self._ligar_menu_contexto_lista()
 
         # Centro: preview com canvas + barras H/V (zoom no ponto do mouse)
         center = ctk.CTkFrame(self.notas_paned)
         self.preview_center = center
         center.grid_rowconfigure(0, weight=1)
         center.grid_columnconfigure(0, weight=1)
+        center.bind("<Configure>", self._ajustar_barras_previa, add="+")
+        self._previa_barras_modo: tuple[bool, bool, bool] | None = None
 
         self.preview_frame = ctk.CTkFrame(center, fg_color="transparent")
         self.preview_frame.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
@@ -581,6 +783,9 @@ class App(ctk.CTk):
 
         self._img_offset = (0, 0)
         self._scroll_focus: tuple[float, float, float, float] | None = None  # fx,fy,mx,my
+        self._previa_ajuste_apos: str | None = None
+        self._canvas_previa_tam = (0, 0)
+        self.preview_canvas.bind("<Configure>", self._on_preview_canvas_configure, add="+")
 
         self.preview_canvas.create_text(
             200,
@@ -607,39 +812,101 @@ class App(ctk.CTk):
         rot_bar = ctk.CTkFrame(center, fg_color="transparent")
         self.preview_rot_bar = rot_bar
         rot_bar.grid(row=1, column=0, pady=4)
-        ctk.CTkButton(rot_bar, text="↺ 90°", width=70, command=lambda: self._rotate(-90)).pack(side="left", padx=3)
-        ctk.CTkButton(rot_bar, text="↻ 90°", width=70, command=lambda: self._rotate(90)).pack(side="left", padx=3)
-        ctk.CTkButton(rot_bar, text="−", width=40, command=lambda: self._zoom_by(1 / 1.25)).pack(side="left", padx=3)
-        self.lbl_zoom = ctk.CTkLabel(rot_bar, text="100%", width=56)
+        giro = ctk.CTkFrame(rot_bar, fg_color="transparent")
+        self.preview_giro = giro
+        giro.pack()
+        self.btn_girar_esq = ctk.CTkButton(giro, text="Girar à esquerda", width=120, command=lambda: self._rotate(-90))
+        self.btn_girar_esq.pack(side="left", padx=3)
+        self.btn_girar_dir = ctk.CTkButton(giro, text="Girar à direita", width=120, command=lambda: self._rotate(90))
+        self.btn_girar_dir.pack(side="left", padx=3)
+        zoom = ctk.CTkFrame(rot_bar, fg_color="transparent")
+        self.preview_zoom = zoom
+        zoom.pack(pady=(4, 0))
+        self.btn_zoom_menos = ctk.CTkButton(
+            zoom,
+            text="–",
+            width=40,
+            font=ctk.CTkFont(size=18, weight="bold"),
+            command=lambda: self._zoom_by(1 / 1.25),
+        )
+        self.btn_zoom_menos.pack(side="left", padx=3)
+        self.lbl_zoom = ctk.CTkLabel(zoom, text="100%", width=56)
         self.lbl_zoom.pack(side="left", padx=2)
-        ctk.CTkButton(rot_bar, text="+", width=40, command=lambda: self._zoom_by(1.25)).pack(side="left", padx=3)
-        ctk.CTkButton(rot_bar, text="Ajustar", width=70, command=self._zoom_fit).pack(side="left", padx=3)
-        ctk.CTkButton(rot_bar, text="100%", width=55, command=self._zoom_100).pack(side="left", padx=3)
+        self.btn_zoom_mais = ctk.CTkButton(zoom, text="+", width=40, command=lambda: self._zoom_by(1.25))
+        self.btn_zoom_mais.pack(side="left", padx=3)
+        self.btn_zoom_ajustar = ctk.CTkButton(zoom, text="Ajustar", width=70, command=self._zoom_fit)
+        self.btn_zoom_ajustar.pack(side="left", padx=3)
+        self.btn_zoom_100 = ctk.CTkButton(zoom, text="100%", width=55, command=self._zoom_100)
+        self.btn_zoom_100.pack(side="left", padx=3)
+
+        pdf_bar = ctk.CTkFrame(center, fg_color="transparent")
+        self.preview_pdf_bar = pdf_bar
+        pdf_bar.grid(row=2, column=0, pady=(0, 2))
+        nav_pdf = ctk.CTkFrame(pdf_bar, fg_color="transparent")
+        self.preview_pdf_nav = nav_pdf
+        nav_pdf.pack()
+        self.btn_pag_ant = ctk.CTkButton(
+            nav_pdf, text="◀", width=40, command=lambda: self._mudar_pagina(-1)
+        )
+        self.btn_pag_ant.pack(side="left", padx=3)
+        self.lbl_pagina = ctk.CTkLabel(nav_pdf, text="", width=150, font=FONT_INTERFACE)
+        self.lbl_pagina.pack(side="left", padx=4)
+        self.btn_pag_prox = ctk.CTkButton(
+            nav_pdf, text="▶", width=40, command=lambda: self._mudar_pagina(1)
+        )
+        self.btn_pag_prox.pack(side="left", padx=3)
+        acoes_pdf = ctk.CTkFrame(pdf_bar, fg_color="transparent")
+        self.preview_pdf_acoes = acoes_pdf
+        acoes_pdf.pack(pady=(4, 0))
+        self.btn_paginas_nota = ctk.CTkButton(
+            acoes_pdf, text="Páginas da nota", width=130, command=self._abrir_paginas_nota
+        )
+        self.btn_paginas_nota.pack(side="left", padx=3)
+        self.btn_dividir_pdf = ctk.CTkButton(
+            acoes_pdf, text="Separar notas", width=120, command=self._abrir_dividir_pdf
+        )
+        self.btn_dividir_pdf.pack(side="left", padx=3)
+        self.btn_reunir_pdf = ctk.CTkButton(
+            acoes_pdf,
+            text="Juntar PDF",
+            width=100,
+            fg_color=COR_FUNDO_SECUNDARIO,
+            text_color=COR_TEXTO,
+            command=self._reunir_pdf_selecionado,
+        )
+        self.btn_reunir_pdf.pack(side="left", padx=3)
+        self._atualizar_barra_pdf(None)
 
         crop_bar = ctk.CTkFrame(center, fg_color="transparent")
         self.preview_crop_bar = crop_bar
-        crop_bar.grid(row=2, column=0, pady=(0, 6))
+        crop_bar.grid(row=3, column=0, pady=(0, 6))
+        linha_crop = ctk.CTkFrame(crop_bar, fg_color="transparent")
+        self.preview_crop_linha1 = linha_crop
+        linha_crop.pack()
         self.btn_crop = ctk.CTkButton(
-            crop_bar,
-            text="✂ Recortar",
-            width=100,
+            linha_crop,
+            text="Recortar",
+            width=90,
             command=self._toggle_crop_mode,
             fg_color=COR_PRIMARIA,
             hover_color=COR_PRIMARIA_HOVER,
         )
         self.btn_crop.pack(side="left", padx=3)
         self.btn_crop_apply = ctk.CTkButton(
-            crop_bar,
-            text="Aplicar recorte",
-            width=120,
+            linha_crop,
+            text="Aplicar",
+            width=90,
             command=self._apply_crop,
             fg_color=COR_SUCESSO,
             hover_color="#0f6b2c",
             state="disabled",
         )
         self.btn_crop_apply.pack(side="left", padx=3)
+        linha_crop_2 = ctk.CTkFrame(crop_bar, fg_color="transparent")
+        self.preview_crop_linha2 = linha_crop_2
+        linha_crop_2.pack(pady=(4, 0))
         self.btn_crop_cancel = ctk.CTkButton(
-            crop_bar,
+            linha_crop_2,
             text="Cancelar",
             width=90,
             command=self._cancel_crop_mode,
@@ -649,40 +916,51 @@ class App(ctk.CTk):
         )
         self.btn_crop_cancel.pack(side="left", padx=3)
         self.btn_crop_undo = ctk.CTkButton(
-            crop_bar,
-            text="↩ Desfazer recorte",
-            width=140,
+            linha_crop_2,
+            text="Desfazer recorte",
+            width=130,
             command=self._undo_crop,
             fg_color=COR_FUNDO_SECUNDARIO,
             text_color=COR_TEXTO_SECUNDARIO,
             state="disabled",
         )
         self.btn_crop_undo.pack(side="left", padx=3)
+        self.btn_crop_apply.configure(text_color_disabled=COR_TEXTO)
+        self.btn_crop_cancel.configure(text_color_disabled=COR_TEXTO_SECUNDARIO)
+        self.btn_crop_undo.configure(text_color_disabled=COR_TEXTO_SECUNDARIO)
         self.lbl_crop_hint = ctk.CTkLabel(
             crop_bar,
             text="",
             text_color=COR_TEXTO_SECUNDARIO,
             font=FONT_DICA,
         )
-        self.lbl_crop_hint.pack(side="left", padx=8)
+        self.lbl_crop_hint.pack(pady=(2, 0))
 
-        # Direita: formulário
+        # Direita: formulário com rolagem; gerar relatório fica sempre visível
         right = ctk.CTkFrame(self.notas_paned)
         right.grid_columnconfigure(0, weight=1)
-        right.grid_rowconfigure(6, weight=1)
+        right.grid_rowconfigure(0, weight=1)
+        self.painel_conferencia = right
 
-        ctk.CTkLabel(right, text="Conferência", font=ctk.CTkFont(size=16, weight="bold")).grid(
+        corpo = ctk.CTkScrollableFrame(right, fg_color="transparent")
+        corpo.grid(row=0, column=0, sticky="nsew")
+        corpo.grid_columnconfigure(0, weight=1)
+        self.conferencia_scroll = corpo
+        corpo.bind("<Configure>", self._ajustar_textos_conferencia, add="+")
+        right.bind("<Configure>", self._ajustar_altura_conferencia, add="+")
+
+        ctk.CTkLabel(corpo, text="Conferência", font=ctk.CTkFont(size=16, weight="bold")).grid(
             row=0, column=0, padx=8, pady=(8, 4), sticky="w"
         )
 
-        self.lbl_arquivo = ctk.CTkLabel(right, text="Arquivo: —", wraplength=260, anchor="w", justify="left")
+        self.lbl_arquivo = ctk.CTkLabel(corpo, text="Arquivo: —", wraplength=260, anchor="w", justify="left")
         self.lbl_arquivo.grid(row=1, column=0, padx=8, pady=2, sticky="ew")
 
-        self.lbl_fonte = ctk.CTkLabel(right, text="Fonte: —", anchor="w")
+        self.lbl_fonte = ctk.CTkLabel(corpo, text="Fonte: —", anchor="w", justify="left", wraplength=260)
         self.lbl_fonte.grid(row=2, column=0, padx=8, pady=2, sticky="ew")
 
         self.lbl_duplicata = ctk.CTkLabel(
-            right,
+            corpo,
             text="",
             anchor="w",
             justify="left",
@@ -692,8 +970,12 @@ class App(ctk.CTk):
         )
         self.lbl_duplicata.grid(row=3, column=0, padx=8, pady=(0, 2), sticky="ew")
 
-        form = ctk.CTkFrame(right, fg_color="transparent")
-        form.grid(row=4, column=0, sticky="ew", padx=8, pady=4)
+        self.painel_duplicata = ctk.CTkFrame(corpo, fg_color=COR_NOTA_BG_DUPLICATA, corner_radius=8)
+        self.painel_duplicata.grid(row=4, column=0, sticky="ew", padx=8, pady=(0, 4))
+        self.painel_duplicata.grid_remove()
+
+        form = ctk.CTkFrame(corpo, fg_color="transparent")
+        form.grid(row=5, column=0, sticky="ew", padx=8, pady=4)
         form.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(form, text="Valor (R$)").grid(row=0, column=0, sticky="w", pady=3)
@@ -729,31 +1011,36 @@ class App(ctk.CTk):
         ).grid(row=0, column=1, padx=(6, 0))
 
         ctk.CTkLabel(form, text="Observações").grid(row=5, column=0, sticky="nw", pady=3)
-        self.txt_obs = ctk.CTkTextbox(form, **opcoes_caixa_texto_ctk(altura_px=70))
+        self.txt_obs = ctk.CTkTextbox(form, width=120, **opcoes_caixa_texto_ctk(altura_px=70))
         self.txt_obs.grid(row=5, column=1, sticky="ew", pady=3, padx=(8, 0))
 
-        self.lbl_conf = ctk.CTkLabel(right, text="Confiança: —", anchor="w")
-        self.lbl_conf.grid(row=5, column=0, padx=8, pady=2, sticky="ew")
+        self.lbl_conf = ctk.CTkLabel(corpo, text="Confiança: —", anchor="w")
+        self.lbl_conf.grid(row=6, column=0, padx=8, pady=2, sticky="ew")
 
-        acoes_nota = ctk.CTkFrame(right, fg_color="transparent")
-        acoes_nota.grid(row=6, column=0, sticky="new", padx=8, pady=8)
+        acoes_nota = ctk.CTkFrame(corpo, fg_color="transparent")
+        acoes_nota.grid(row=7, column=0, sticky="ew", padx=8, pady=8)
 
-        self.btn_aplicar = ctk.CTkButton(acoes_nota, text="Aplicar edição", command=self._apply_edits)
+        self.btn_aplicar = ctk.CTkButton(acoes_nota, text="Salvar correções desta nota", command=self._apply_edits)
         self.btn_conferida = ctk.CTkButton(
-            acoes_nota, text="Marcar conferida", fg_color=COR_SUCESSO, command=self._mark_conferida
+            acoes_nota, text="Confirmar que esta nota está certa", fg_color=COR_SUCESSO, command=self._mark_conferida
         )
         self.btn_desfazer_conferida = ctk.CTkButton(
             acoes_nota,
-            text="Remover conferida",
+            text="Desfazer confirmação",
             fg_color="#5f6368",
             hover_color="#3c4043",
             command=self._unmark_conferida,
         )
         self.btn_excluir = ctk.CTkButton(
-            acoes_nota, text="Excluir nota", fg_color=COR_ERRO, command=self._exclude
+            acoes_nota, text="Tirar esta nota do relatório", fg_color=COR_ERRO, command=self._exclude
         )
-        self.btn_restaurar = ctk.CTkButton(acoes_nota, text="Restaurar nota", command=self._restore)
-        self.btn_reextrair = ctk.CTkButton(acoes_nota, text="Reextrair", command=self._reextract_selected)
+        self.btn_restaurar = ctk.CTkButton(
+            acoes_nota,
+            text="Restaurar esta nota no relatório",
+            fg_color=COR_SUCESSO,
+            command=self._restore,
+        )
+        self.btn_reextrair = ctk.CTkButton(acoes_nota, text="Ler esta nota de novo", command=self._reextract_selected)
         self.btn_conversa_ia = ctk.CTkButton(
             acoes_nota,
             text="Ver conversa com a IA",
@@ -768,11 +1055,13 @@ class App(ctk.CTk):
 
         self._build_status_bar(right)
 
-        self.notas_paned.add(left, minsize=200, stretch="always")
-        self.notas_paned.add(center, minsize=280, stretch="always")
-        self.notas_paned.add(right, minsize=220, stretch="always")
+        self.notas_paned.add(left, minsize=self._px_escala(250), stretch="always")
+        self.notas_paned.add(center, minsize=self._px_escala(280), stretch="always")
+        self.notas_paned.add(right, minsize=self._px_escala(230), stretch="always")
         self.notas_paned.bind("<ButtonRelease-1>", self._on_notas_paned_release)
-        self.after(250, self._restaurar_layout_notas)
+        left.bind("<Configure>", self._ajustar_textos_lista, add="+")
+        self.after(1, self._restaurar_layout_notas)
+        self.after(120, self._restaurar_layout_notas)
 
     def _layout_notas_ratios(self) -> dict[str, float]:
         layout = load_user_settings().get("layout_notas") or {}
@@ -783,6 +1072,8 @@ class App(ctk.CTk):
             s0, s1 = 0.28, 0.72
         s0 = min(max(s0, 0.12), 0.55)
         s1 = min(max(s1, s0 + 0.15), 0.88)
+        if (s1 - s0) < 0.28:
+            s0, s1 = 0.30, 0.70
         return {"sash0": s0, "sash1": s1}
 
     def _restaurar_layout_notas(self) -> None:
@@ -796,10 +1087,492 @@ class App(ctk.CTk):
                 self.after(200, self._restaurar_layout_notas)
                 return
             ratios = self._layout_notas_ratios()
-            self.notas_paned.sash_place(0, int(total * ratios["sash0"]), 0)
-            self.notas_paned.sash_place(1, int(total * ratios["sash1"]), 0)
+            self._posicionar_colunas_notas(int(total * ratios["sash0"]), int(total * ratios["sash1"]))
+            self._largura_notas_vista = total
+            self._agendar_reenquadrar_previa()
         except Exception:
             pass
+
+    def _px_escala(self, valor: int) -> int:
+        try:
+            return max(1, int(round(valor * float(self._get_window_scaling()))))
+        except Exception:
+            return valor
+
+    def _preparar_janela(self) -> None:
+        from app.gui.janela import restaurar_janela_principal
+
+        restaurar_janela_principal(self)
+        self.bind("<Configure>", self._on_janela_configure, add="+")
+        self.after(160, self._garantir_janela_visivel)
+        self.after(80, self._ajustar_colunas_notas)
+
+    def _garantir_janela_visivel(self) -> None:
+        try:
+            from app.gui.janela import garantir_janela_na_tela
+
+            garantir_janela_na_tela(self)
+        except Exception:
+            pass
+
+    def _on_janela_configure(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        if self._ajuste_janela_apos is not None:
+            try:
+                self.after_cancel(self._ajuste_janela_apos)
+            except Exception:
+                pass
+        self._ajuste_janela_apos = self.after(90, self._apos_redimensionar_janela)
+
+    def _apos_redimensionar_janela(self) -> None:
+        self._ajuste_janela_apos = None
+        try:
+            from app.gui.janela import garantir_janela_na_tela
+
+            garantir_janela_na_tela(self)
+        except Exception:
+            pass
+        self._ajustar_colunas_notas()
+        self._ajustar_textos_lista()
+        self._ajustar_quebra_previa()
+        self._ajustar_barras_previa()
+        self._ajustar_altura_conferencia()
+        self._ajustar_altura_dados()
+        self._ajustar_chrome_lista()
+        self._ajustar_rodape_janela()
+        self._agendar_reenquadrar_previa()
+
+    def _limites_colunas_notas(self, total: int) -> tuple[int, int, int]:
+        minimo_lista = min(self._px_escala(250), max(180, total // 4))
+        minimo_centro = min(self._px_escala(280), max(200, total // 4))
+        minimo_conf = min(self._px_escala(230), max(180, total // 5))
+        if minimo_lista + minimo_centro + minimo_conf > total:
+            minimo_lista = max(160, total // 4)
+            minimo_centro = max(180, total // 3)
+            minimo_conf = max(160, total - minimo_lista - minimo_centro)
+        return minimo_lista, minimo_centro, minimo_conf
+
+    def _posicionar_colunas_notas(self, x0: int, x1: int) -> None:
+        total = max(self.notas_paned.winfo_width(), 1)
+        minimo_lista, minimo_centro, minimo_conf = self._limites_colunas_notas(total)
+        x0 = max(minimo_lista, min(int(x0), total - minimo_centro - minimo_conf))
+        x1 = max(x0 + minimo_centro, min(int(x1), total - minimo_conf))
+        self.notas_paned.sash_place(0, x0, 0)
+        self.notas_paned.sash_place(1, x1, 0)
+
+    def _ajustar_colunas_notas(self) -> None:
+        if not hasattr(self, "notas_paned"):
+            return
+        try:
+            if self.tabview.get() != "Notas e relatório":
+                return
+        except Exception:
+            return
+        try:
+            total = self.notas_paned.winfo_width()
+            if total < 200:
+                return
+            x0, _ = self.notas_paned.sash_coord(0)
+            x1, _ = self.notas_paned.sash_coord(1)
+            anterior = self._largura_notas_vista or total
+            if anterior > 0 and abs(total - anterior) > 8 and x0 > 0 and x1 > x0:
+                escala = total / anterior
+                x0 = int(x0 * escala)
+                x1 = int(x1 * escala)
+            self._posicionar_colunas_notas(x0, x1)
+            self._largura_notas_vista = total
+            self._ajustar_textos_conferencia()
+        except Exception:
+            pass
+
+    def _ajustar_textos_lista(self, _event=None) -> None:
+        if not hasattr(self, "notas_paned"):
+            return
+        try:
+            largura = max(120, self.notas_paned.sash_coord(0)[0] - 24)
+        except Exception:
+            return
+        for nome in ("lbl_banner_duplicatas", "lbl_banner_exclusao"):
+            label = getattr(self, nome, None)
+            if label is not None:
+                try:
+                    label.configure(wraplength=largura)
+                except Exception:
+                    pass
+        try:
+            largura_cabeca = int(self.lbl_dica_lista.master.winfo_width())
+            if largura_cabeca >= 40:
+                largura_cabeca = min(largura, largura_cabeca)
+            else:
+                largura_cabeca = largura
+            self._quebrar_rotulo_lista(self.lbl_dica_lista, largura_cabeca)
+            self._quebrar_rotulo_lista(self.lbl_motor, largura_cabeca)
+        except Exception:
+            pass
+        self._ajustar_botoes_lista(largura)
+        self._ajustar_escopo_lista(largura)
+        self._ajustar_agrupar(largura)
+        self._ajustar_rotulos_lista(largura)
+        self._ajustar_textos_conferencia()
+
+    def _ajustar_botoes_lista(self, largura: int) -> None:
+        if not hasattr(self, "btns_lista"):
+            return
+        estreito = largura < self._px_escala(360)
+        if self._lista_botoes_estreitos is estreito:
+            return
+        self._lista_botoes_estreitos = estreito
+        try:
+            if estreito:
+                self.btns_lista.grid_columnconfigure((0, 1, 2), weight=0)
+                self.btns_lista.grid_columnconfigure(0, weight=1)
+                self.btn_pasta_notas.configure(text="1. Abrir pasta")
+                self.btn_escanear.configure(text="2. Atualizar lista")
+                self.btn_extrair.configure(text="3. Ler dados")
+                self.btn_pasta_notas.grid(row=0, column=0, columnspan=3, sticky="ew", padx=2, pady=2)
+                self.btn_escanear.grid(row=1, column=0, columnspan=3, sticky="ew", padx=2, pady=2)
+                self.btn_extrair.grid(row=2, column=0, columnspan=3, sticky="ew", padx=2, pady=2)
+            else:
+                self.btns_lista.grid_columnconfigure(0, weight=1)
+                self.btns_lista.grid_columnconfigure(1, weight=1)
+                self.btns_lista.grid_columnconfigure(2, weight=1)
+                self.btn_pasta_notas.configure(text="1. Abrir pasta")
+                self.btn_escanear.configure(text="2. Atualizar lista")
+                self.btn_extrair.configure(text="3. Ler dados")
+                self.btn_pasta_notas.grid(row=0, column=0, columnspan=1, sticky="ew", padx=2, pady=2)
+                self.btn_escanear.grid(row=0, column=1, columnspan=1, sticky="ew", padx=2, pady=2)
+                self.btn_extrair.grid(row=0, column=2, columnspan=1, sticky="ew", padx=2, pady=2)
+        except Exception:
+            pass
+
+    def _quebrar_rotulo_lista(self, label, largura_fisica: int) -> None:
+        """Quebra o texto na largura visível e reserva altura para as linhas."""
+        try:
+            escala = float(label._get_widget_scaling())
+        except Exception:
+            escala = 1.0
+        if escala <= 0:
+            escala = 1.0
+        try:
+            largura_widget = int(label.winfo_width())
+        except Exception:
+            largura_widget = 0
+        if largura_widget >= 40:
+            largura_fisica = min(largura_fisica, largura_widget)
+        quebra = max(80, int(largura_fisica / escala) - 20)
+        try:
+            if int(label.cget("wraplength") or 0) != quebra:
+                label.configure(wraplength=quebra)
+        except Exception:
+            return
+        self.after_idle(lambda alvo=label: self._ajustar_altura_rotulo_lista(alvo))
+
+    def _ajustar_altura_rotulo_lista(self, label) -> None:
+        try:
+            if not label.winfo_exists() or not label.winfo_ismapped():
+                return
+            escala = float(label._get_widget_scaling())
+            if escala <= 0:
+                escala = 1.0
+            pedido = int(label._label.winfo_reqheight())
+            if pedido < 8:
+                return
+            altura = max(28, int(round(pedido / escala)) + 4)
+            atual = int(label.cget("height") or 0)
+            if abs(atual - altura) > 1:
+                label.configure(height=altura)
+        except Exception:
+            pass
+
+    def _ajustar_escopo_lista(self, largura: int) -> None:
+        """Empilha os filtros da lista quando a coluna fica estreita."""
+        if not hasattr(self, "scope_lista"):
+            return
+        try:
+            escala = float(self._get_window_scaling())
+        except Exception:
+            escala = 1.0
+        if escala <= 0:
+            escala = 1.0
+        estreito = (largura / escala) < 340
+        if self._escopo_estreito is estreito:
+            return
+        self._escopo_estreito = estreito
+        try:
+            self.radio_scope_ativas.pack_forget()
+            self.radio_scope_excluidas.pack_forget()
+            if estreito:
+                self.radio_scope_ativas.pack(anchor="w", pady=(0, 4))
+                self.radio_scope_excluidas.pack(anchor="w")
+            else:
+                self.radio_scope_ativas.pack(side="left", padx=(0, 18))
+                self.radio_scope_excluidas.pack(side="left")
+        except Exception:
+            pass
+
+    def _ajustar_agrupar(self, largura: int) -> None:
+        if not hasattr(self, "filt_agrupar"):
+            return
+        estreito = largura < self._px_escala(300)
+        if self._agrupar_estreito is estreito:
+            return
+        self._agrupar_estreito = estreito
+        try:
+            if estreito:
+                self.lbl_agrupar.grid(row=0, column=0, columnspan=3, sticky="w", padx=(0, 8))
+                self._radios_agrupar[0].grid(row=1, column=0, sticky="w", padx=(0, 12), pady=1)
+                self._radios_agrupar[1].grid(row=1, column=1, sticky="w", padx=(0, 12), pady=1)
+                self._radios_agrupar[2].grid(row=2, column=0, sticky="w", padx=(0, 12), pady=1)
+            else:
+                self.lbl_agrupar.grid(row=0, column=0, columnspan=1, sticky="w", padx=(0, 8))
+                for i, radio in enumerate(self._radios_agrupar):
+                    radio.grid(row=0, column=i + 1, sticky="w", padx=(0, 12), pady=0)
+        except Exception:
+            pass
+
+    def _ajustar_rodape_janela(self) -> None:
+        label = getattr(self, "lbl_status_janela", None)
+        resumo = getattr(self, "lbl_resumo_janela", None)
+        if label is None:
+            return
+        try:
+            largura = int(self.winfo_width()) - 36
+            if resumo is not None:
+                largura -= max(int(resumo.winfo_width()), 80)
+            label.configure(wraplength=max(180, largura))
+        except Exception:
+            pass
+
+    def _ajustar_barras_previa(self, _event=None) -> None:
+        """Nas telas baixas, junta as barras da prévia para sobrar área da nota."""
+        if not hasattr(self, "preview_center"):
+            return
+        try:
+            largura = int(self.preview_center.winfo_width())
+            altura = int(self.preview_center.winfo_height())
+        except Exception:
+            return
+        if largura < 80 or altura < 80:
+            return
+        compacto = altura < 560
+        giro_junto = compacto and largura >= 500
+        crop_junto = compacto and largura >= 480
+        modo = (compacto, giro_junto, crop_junto)
+        if modo == getattr(self, "_previa_barras_modo", None):
+            return
+        self._previa_barras_modo = modo
+        try:
+            self.preview_giro.pack_forget()
+            self.preview_zoom.pack_forget()
+            if giro_junto:
+                self.preview_giro.pack(side="left")
+                self.preview_zoom.pack(side="left", padx=(10, 0))
+            else:
+                self.preview_giro.pack()
+                self.preview_zoom.pack(pady=(4, 0))
+
+            for botao in (self.btn_crop, self.btn_crop_apply, self.btn_crop_cancel, self.btn_crop_undo):
+                botao.pack_forget()
+            if crop_junto:
+                self.preview_crop_linha2.pack_forget()
+                self.btn_crop.pack(in_=self.preview_crop_linha1, side="left", padx=3)
+                self.btn_crop_apply.pack(in_=self.preview_crop_linha1, side="left", padx=3)
+                self.btn_crop_cancel.pack(in_=self.preview_crop_linha1, side="left", padx=3)
+                self.btn_crop_undo.pack(in_=self.preview_crop_linha1, side="left", padx=3)
+            else:
+                self.preview_crop_linha2.pack(pady=(4, 0))
+                self.btn_crop.pack(in_=self.preview_crop_linha1, side="left", padx=3)
+                self.btn_crop_apply.pack(in_=self.preview_crop_linha1, side="left", padx=3)
+                self.btn_crop_cancel.pack(in_=self.preview_crop_linha2, side="left", padx=3)
+                self.btn_crop_undo.pack(in_=self.preview_crop_linha2, side="left", padx=3)
+            pady = 2 if compacto else 4
+            self.preview_rot_bar.grid_configure(pady=pady)
+            self.preview_crop_bar.grid_configure(pady=(0, 2 if compacto else 6))
+        except Exception:
+            pass
+
+    def _ajustar_rotulos_lista(self, largura: int) -> None:
+        """Quebra o texto da nota quando a coluna da lista fica estreita."""
+        if not hasattr(self, "list_frame"):
+            return
+        try:
+            escala = float(self._get_window_scaling())
+        except Exception:
+            escala = 1.0
+        if escala <= 0:
+            escala = 1.0
+        quebra = max(90, int(int(largura) / escala) - 36)
+        for linha in self._list_item_widgets.values():
+            lbl = getattr(linha, "_lbl_nota", None)
+            if lbl is None:
+                continue
+            extra = 0
+            if getattr(linha, "_btn_dup", None) is not None:
+                extra = 104
+            largura_texto = max(80, quebra - extra)
+            try:
+                lbl.configure(wraplength=largura_texto, justify="left", anchor="w")
+                base = int(getattr(linha, "_altura_base", 36))
+                texto = str(getattr(linha, "_texto_base", "") or "")
+                # Mantém a linha compacta; só cresce se o texto realmente quebrar.
+                linha.configure(height=base + 18 if len(texto) * 6.2 > largura_texto else base)
+            except Exception:
+                pass
+
+    def _ajustar_altura_conferencia(self, event=None) -> None:
+        """Mantém a conferência rolável e o botão de gerar relatório visível."""
+        painel = getattr(self, "painel_conferencia", None)
+        scroll = getattr(self, "conferencia_scroll", None)
+        rodape = getattr(self, "rodape_conferencia", None)
+        if painel is None or scroll is None or rodape is None:
+            return
+        if event is not None and event.widget is not painel:
+            return
+        try:
+            escala = float(self._get_window_scaling())
+        except Exception:
+            escala = 1.0
+        if escala <= 0:
+            escala = 1.0
+        try:
+            disponivel = int(painel.winfo_height()) - int(rodape.winfo_height()) - 4
+            altura = max(120, int(disponivel / escala))
+            atual = int(float(scroll.cget("height") or 0))
+            if abs(atual - altura) > 2:
+                scroll.configure(height=altura)
+        except Exception:
+            pass
+
+    def _ajustar_textos_conferencia(self, _event=None) -> None:
+        painel = getattr(self, "conferencia_scroll", None) or getattr(self, "painel_conferencia", None)
+        if painel is None:
+            return
+        try:
+            largura = max(160, int(painel.winfo_width()) - 28)
+        except Exception:
+            return
+        for nome in ("lbl_arquivo", "lbl_fonte", "lbl_duplicata"):
+            label = getattr(self, nome, None)
+            if label is None:
+                continue
+            try:
+                label.configure(wraplength=largura)
+            except Exception:
+                pass
+
+    def _on_preview_canvas_configure(self, event=None) -> None:
+        if event is not None and event.widget is not self.preview_canvas:
+            return
+        try:
+            tam = (int(self.preview_canvas.winfo_width()), int(self.preview_canvas.winfo_height()))
+        except Exception:
+            return
+        if tam == self._canvas_previa_tam or tam[0] < 40 or tam[1] < 40:
+            return
+        self._canvas_previa_tam = tam
+        self._agendar_reenquadrar_previa()
+
+    def _agendar_reenquadrar_previa(self) -> None:
+        if self._previa_ajuste_apos is not None:
+            try:
+                self.after_cancel(self._previa_ajuste_apos)
+            except Exception:
+                pass
+        self._previa_ajuste_apos = self.after(40, self._reenquadrar_previa_se_preciso)
+
+    def _reenquadrar_previa_se_preciso(self) -> None:
+        self._previa_ajuste_apos = None
+        if self._preview_pil is None:
+            return
+        try:
+            if self.tabview.get() != "Notas e relatório":
+                return
+        except Exception:
+            return
+        if abs(self._zoom - self._fit_zoom) > 0.02:
+            return
+        self._zoom_fit()
+
+    def _ajustar_altura_dados(self, event=None) -> None:
+        """Impede que o formulário passe por baixo dos botões de salvar."""
+        aba = getattr(self, "_dados_aba", None)
+        wrap = getattr(self, "_dados_wrap", None)
+        acoes = getattr(self, "_dados_acoes", None)
+        if aba is None or wrap is None or acoes is None:
+            return
+        if event is not None and event.widget is not aba:
+            return
+        try:
+            escala = float(self._get_window_scaling())
+        except Exception:
+            escala = 1.0
+        if escala <= 0:
+            escala = 1.0
+        try:
+            disponivel = int(aba.winfo_height()) - int(acoes.winfo_height()) - 12
+            altura = max(140, int(disponivel / escala))
+            atual = int(float(wrap.cget("height") or 0))
+            if abs(atual - altura) > 2:
+                wrap.configure(height=altura)
+        except Exception:
+            pass
+
+    def _ajustar_chrome_lista(self) -> None:
+        """Em área baixa, recolhe o texto de ajuda para sobrar lista de notas."""
+        if not hasattr(self, "notas_paned") or not hasattr(self, "lbl_dica_lista"):
+            return
+        try:
+            escala = float(self._get_window_scaling())
+        except Exception:
+            escala = 1.0
+        if escala <= 0:
+            escala = 1.0
+        try:
+            curto = (int(self.notas_paned.winfo_height()) / escala) < 430
+        except Exception:
+            return
+        if getattr(self, "_lista_curta", None) is curto:
+            return
+        self._lista_curta = curto
+        try:
+            if curto:
+                self.lbl_dica_lista.grid_remove()
+                self.lbl_motor.grid_remove()
+            else:
+                self.lbl_dica_lista.grid()
+                self.lbl_motor.grid()
+        except Exception:
+            pass
+
+    def _ajustar_quebra_dados(self, _event=None) -> None:
+        wrap = getattr(self, "_dados_wrap", None)
+        if wrap is None:
+            return
+        try:
+            largura = max(240, int(wrap.winfo_width()) - 48)
+        except Exception:
+            return
+        try:
+            self.lbl_pasta_projeto.configure(wraplength=max(280, largura - 180))
+            self.lbl_status_assinatura.configure(wraplength=max(180, largura - 460))
+        except Exception:
+            pass
+
+    def _ajustar_quebra_previa(self) -> None:
+        if not hasattr(self, "previa_scroll"):
+            return
+        try:
+            largura = max(280, self.previa_scroll.winfo_width() - 36)
+        except Exception:
+            return
+        for nome in ("lbl_previa_financeiro", "lbl_previa_meta", "lbl_previa_composicao", "lbl_previa_cat_rodape"):
+            label = getattr(self, nome, None)
+            if label is not None:
+                try:
+                    label.configure(wraplength=largura)
+                except Exception:
+                    pass
 
     def _salvar_layout_notas(self) -> None:
         if not hasattr(self, "notas_paned"):
@@ -822,6 +1595,8 @@ class App(ctk.CTk):
     def _on_notas_paned_release(self, _event=None) -> None:
         # Pequeno delay para o sash já ter a posição final
         self.after(50, self._salvar_layout_notas)
+        self._ajustar_textos_lista()
+        self._agendar_reenquadrar_previa()
 
     def _build_tab_previa(self, aba) -> None:
         """Prévia visual dos gastos — resumo financeiro e composição por categoria."""
@@ -994,6 +1769,7 @@ class App(ctk.CTk):
     def _refresh_previa_visual(self) -> None:
         if not hasattr(self, "previa_cat_frame"):
             return
+        self._previa_suja = False
 
         self._sincronizar_combos_periodo()
         ativos = self._receipts_para_visao(incluir_excluidas=False)
@@ -1012,7 +1788,10 @@ class App(ctk.CTk):
                 continue
             cat = (r.categoria or "").strip() or "Outros"
             totais_visao[cat] = totais_visao.get(cat, 0.0) + v
-        total = float(sum(totais_visao.values()))
+        total_notas = float(sum(totais_visao.values()))
+        total_diarias = self._total_diarias_visao()
+        qtd_diarias = self._quantidade_diarias_visao()
+        total = total_notas + total_diarias
         adiant = float(self.trip.adiantamento or 0)
         tem_adiant = self.trip.adiantamento is not None and self._view_period.get() == "todos"
         saldo = total - adiant if tem_adiant else total
@@ -1026,7 +1805,9 @@ class App(ctk.CTk):
 
         self._previa_kpi_labels["total"].configure(text=format_brl(total))
         self._previa_kpi_hints["total"].configure(
-            text=f"{len(com_valor)} nota(s) com valor" + (f" · {len(sem_valor)} sem valor" if sem_valor else "")
+            text=f"{len(com_valor)} nota(s) com valor"
+            + (f" · {len(sem_valor)} sem valor" if sem_valor else "")
+            + (f" · {qtd_diarias} diária(s) {format_brl(total_diarias)}" if qtd_diarias else "")
             + (f" · filtro: {filtro}" if self._view_period.get() != "todos" else "")
         )
         if tem_adiant:
@@ -1109,6 +1890,13 @@ class App(ctk.CTk):
             )
         if not tem_adiant and self._view_period.get() == "todos" and total > 0 and self.trip.adiantamento is None:
             alertas.append(("#5f6368", "Adiantamento não informado"))
+        if (
+            self.trip.inicio_contratual
+            and self.trip.termino_contratual
+            and self._quantidade_diarias_visao() == 0
+            and self._view_period.get() != "sem_data"
+        ):
+            alertas.append(("#5f6368", "Período preenchido e nenhuma diária de alimentação marcada"))
         n_sem_data_proj = len(notas_sem_data(self.trip.receipts))
         if self._view_period.get() not in ("todos", "sem_data") and n_sem_data_proj:
             alertas.append(
@@ -1141,6 +1929,9 @@ class App(ctk.CTk):
         for r in com_valor:
             cat = (r.categoria or "").strip() or "Outros"
             qtd_por_cat[cat] = qtd_por_cat.get(cat, 0) + 1
+        if total_diarias:
+            totais["Diária de alimentação"] = total_diarias
+            qtd_por_cat["Diária de alimentação"] = qtd_diarias
 
         if not totais:
             self.lbl_previa_composicao.configure(text="")
@@ -1169,9 +1960,10 @@ class App(ctk.CTk):
                     self.previa_cat_frame, fg_color=cor, width=10, height=10, corner_radius=3
                 ).grid(row=i, column=0, sticky="w", padx=(4, 6), pady=6)
 
+                unidade = "diária" if cat == "Diária de alimentação" else "nota"
                 ctk.CTkLabel(
                     self.previa_cat_frame,
-                    text=f"{cat}  ·  {n} nota{'s' if n != 1 else ''}",
+                    text=f"{cat}  ·  {n} {unidade}{'s' if n != 1 else ''}",
                     anchor="w",
                     width=220,
                 ).grid(row=i, column=1, sticky="w", padx=2, pady=6)
@@ -1258,7 +2050,9 @@ class App(ctk.CTk):
         for r in ordenados:
             linha = ctk.CTkFrame(self.previa_top_frame, fg_color="transparent")
             linha.pack(fill="x", padx=4, pady=2)
-            estab = (r.estabelecimento or Path(r.arquivo).name)[:48]
+            estab = r.nome_exibicao()[:48]
+            if r.consumo_sem_nota():
+                estab = f"{estab} (sem nota)"[:48]
             data = r.data or "sem data"
             cat = r.categoria or "Outros"
             badge = "OK" if r.status == ReceiptStatus.CONFERIDA else "…"
@@ -1278,7 +2072,8 @@ class App(ctk.CTk):
     def _build_status_bar(self, parent) -> None:
         """Rodapé da coluna de conferência: status, progresso e gerar relatório."""
         rodape = ctk.CTkFrame(parent, fg_color=COR_FUNDO_SECUNDARIO, corner_radius=0)
-        rodape.grid(row=6, column=0, sticky="sew", padx=0, pady=0)
+        self.rodape_conferencia = rodape
+        rodape.grid(row=1, column=0, sticky="ew", padx=0, pady=0)
 
         self.lbl_status = ctk.CTkLabel(
             rodape,
@@ -1296,7 +2091,7 @@ class App(ctk.CTk):
 
         ctk.CTkButton(
             rodape,
-            text="Gerar relatório",
+            text="4. Gerar relatório",
             height=36,
             fg_color=COR_PRIMARIA,
             hover_color=COR_PRIMARIA_HOVER,
@@ -1384,6 +2179,8 @@ class App(ctk.CTk):
             atual = resolve_path(self.trip.pasta_raiz)
             if atual.resolve() == pasta.resolve():
                 return
+        if hasattr(self, "painel_diarias"):
+            self.painel_diarias.gravar_agora()
         self._persist()
         try:
             trip = carregar_projeto(pasta)
@@ -1413,7 +2210,15 @@ class App(ctk.CTk):
 
         self._refresh_list()
         self._refresh_totais()
+        if hasattr(self, "painel_diarias"):
+            self.painel_diarias.recarregar()
         self._clear_form_if_needed()
+        n_fatiados = self._contar_pdfs_fatiados()
+        if n_fatiados:
+            self._set_status(
+                f"{n_fatiados} PDF(s) antigo(s) ainda estão em várias notas. "
+                "Selecione uma delas e use «Reunir PDF» se for o mesmo comprovante."
+            )
         if self.trip.receipts:
             first = next((r for r in self.trip.receipts if r.status != ReceiptStatus.EXCLUIDA), None)
             if first:
@@ -1569,6 +2374,9 @@ class App(ctk.CTk):
         dlg.minsize(480, 220)
         dlg.transient(self)
         dlg.grab_set()
+        from app.gui.janela import agendar_encaixe_dialogo
+
+        agendar_encaixe_dialogo(dlg)
 
         frame = ctk.CTkFrame(dlg, fg_color="transparent")
         frame.pack(fill="both", expand=True, padx=16, pady=16)
@@ -1836,6 +2644,23 @@ class App(ctk.CTk):
     def _alternar_tema_aplicacao(self) -> None:
         alternar_tema()
         forcar_redesenho_tema(self)
+        # CustomTkinter 6 termina a troca de aparência depois do redesenho imediato.
+        self.after(250, self._redesenhar_apos_tema)
+
+    def _redesenhar_apos_tema(self) -> None:
+        """Atualiza listas e prévia depois que o CustomTkinter aplica o novo tema."""
+        try:
+            self._refresh_list()
+        except Exception:
+            pass
+        try:
+            self._refresh_previa_visual()
+        except Exception:
+            pass
+        try:
+            self.update_idletasks()
+        except Exception:
+            pass
 
     def refresh_apos_tema(self) -> None:
         """Hook chamado por forcar_redesenho_tema após alternar claro/escuro."""
@@ -1892,6 +2717,9 @@ class App(ctk.CTk):
         topo.transient(self)
         topo.geometry("760x620")
         topo.minsize(520, 400)
+        from app.gui.janela import agendar_encaixe_dialogo
+
+        agendar_encaixe_dialogo(topo)
         ctk.CTkLabel(
             topo,
             text=str(caminho),
@@ -1934,14 +2762,40 @@ class App(ctk.CTk):
             tab = self.tabview.get()
         except Exception:
             return
-        if tab == "Notas e relatório" and getattr(self, "_last_tab", None) != tab:
-            n = self._sync_novas_notas(silent=True)
-            if n:
-                self._set_status(f"{len(n)} nova(s) nota(s) na pasta. Use Extrair para ler.")
-            self.after(100, self._restaurar_layout_notas)
-        if tab == "Prévia visual":
-            self._refresh_previa_visual()
+        anterior = getattr(self, "_last_tab", None)
+        if anterior == "Diárias de alimentação" and hasattr(self, "painel_diarias"):
+            self.painel_diarias.gravar_agora()
         self._last_tab = tab
+        # A troca de aba precisa terminar de desenhar antes de qualquer ajuste.
+        self.after(1, lambda atual=tab, antes=anterior: self._atualizar_aba_visivel(atual, antes))
+
+    def _atualizar_aba_visivel(self, tab: str, anterior: str | None) -> None:
+        try:
+            if self.tabview.get() != tab:
+                return
+        except Exception:
+            return
+        if tab == "Notas e relatório" and anterior != tab:
+            self._restaurar_layout_notas()
+            self._ajustar_colunas_notas()
+            self._ajustar_textos_lista()
+            self._ajustar_chrome_lista()
+            self._agendar_reenquadrar_previa()
+            self.after(30, self._sincronizar_notas_ao_abrir_aba)
+        if tab == "Diárias de alimentação" and hasattr(self, "painel_diarias"):
+            self.painel_diarias.recarregar_se_preciso()
+        if tab == "Prévia visual" and self._previa_suja:
+            self._refresh_previa_visual()
+
+    def _sincronizar_notas_ao_abrir_aba(self) -> None:
+        try:
+            if self.tabview.get() != "Notas e relatório":
+                return
+        except Exception:
+            return
+        n = self._sync_novas_notas(silent=True)
+        if n:
+            self._set_status(f"{len(n)} nova(s) nota(s) na pasta. Use Extrair para ler.")
 
     def _sync_novas_notas(self, *, silent: bool = False) -> list:
         """Inclui arquivos novos da pasta sem alterar notas já cadastradas."""
@@ -1961,8 +2815,16 @@ class App(ctk.CTk):
         return novos
 
     def _on_close(self) -> None:
+        if self._menu_contexto_notas is not None:
+            self._menu_contexto_notas.fechar()
         try:
             self._salvar_layout_notas()
+        except Exception:
+            pass
+        try:
+            from app.gui.janela import salvar_janela_principal
+
+            salvar_janela_principal(self)
         except Exception:
             pass
         if self._bg_thread is not None and self._bg_thread.is_alive():
@@ -1973,6 +2835,8 @@ class App(ctk.CTk):
                 pass
             self._bg_thread.join(timeout=25.0)
         try:
+            if hasattr(self, "painel_diarias"):
+                self.painel_diarias.cancelar_gravacao_agendada()
             if self.trip.pasta_raiz:
                 self._persist()
         except Exception:
@@ -1982,11 +2846,75 @@ class App(ctk.CTk):
     # ---------- helpers ----------
 
     def _set_status(self, text: str) -> None:
-        self.lbl_status.configure(text=text)
+        try:
+            self.lbl_status.configure(text=text)
+        except Exception:
+            pass
+        try:
+            self.lbl_status_janela.configure(text=text)
+        except Exception:
+            pass
+
+    def _set_progress(self, valor: float) -> None:
+        valor = max(0.0, min(1.0, float(valor)))
+        try:
+            self.progress.set(valor)
+        except Exception:
+            pass
+        try:
+            self.progress_janela.set(valor)
+        except Exception:
+            pass
+
+    def _atualizar_resumo_janela(self) -> None:
+        ativas = [r for r in self.trip.receipts if r.status != ReceiptStatus.EXCLUIDA]
+        n_dup = len(self._ids_em_duplicata)
+        n_conf = sum(1 for r in ativas if r.status == ReceiptStatus.CONFERIDA)
+        n_ler = sum(1 for r in ativas if not (r.fonte_extracao or "").strip() or r.fonte_extracao == "falha")
+        partes = [f"{len(ativas)} nota(s)", f"{n_conf} confirmada(s)"]
+        if n_ler:
+            partes.append(f"{n_ler} sem ler")
+        if n_dup:
+            partes.append(f"{n_dup} repetida(s)")
+        try:
+            self.lbl_resumo_janela.configure(text="  ·  ".join(partes))
+        except Exception:
+            pass
+
+    def _ids_grupo_duplicata(self, rid: str) -> list[str]:
+        for grupo in self._dup_grupos.values():
+            if rid in grupo:
+                return list(grupo)
+        return []
+
+    def _atualizar_banner_duplicatas(self) -> None:
+        n_grupos = len(self._dup_grupos)
+        n_notas = len(self._ids_em_duplicata)
+        try:
+            if n_grupos:
+                self.banner_duplicatas.grid()
+                self.lbl_banner_duplicatas.configure(
+                    text=(
+                        f"{n_notas} notas repetidas em {n_grupos} grupo(s). "
+                        "Em cada linha use «Excluir esta» para tirar só aquela nota."
+                    )
+                )
+                self.chk_so_duplicatas.configure(text=f"Mostrar só notas repetidas ({n_notas})")
+            else:
+                self.banner_duplicatas.grid_remove()
+                self.chk_so_duplicatas.configure(text="Mostrar só notas repetidas")
+                if self._so_duplicatas.get():
+                    self._so_duplicatas.set(False)
+        except Exception:
+            pass
 
     def _refresh_motor_label(self) -> None:
         motor = load_user_settings().get("motor", "local")
-        self.lbl_motor.configure(text=f"Motor: {motor_label(motor)}")
+        try:
+            self.lbl_motor.configure(text=f"Leitura: {motor_label(motor)}")
+            self._ajustar_textos_lista()
+        except Exception:
+            pass
 
     def _open_settings(self) -> None:
         SettingsDialog(self, on_saved=self._on_settings_saved)
@@ -2003,7 +2931,45 @@ class App(ctk.CTk):
             return
         with self._persist_lock:
             self._sync_meta_from_fields()
+            self._ajustar_diarias_ao_periodo()
             save_trip(self.trip)
+
+    def _ajustar_diarias_ao_periodo(self) -> None:
+        inicio = parse_data_usuario(self.trip.inicio_contratual)
+        fim = parse_data_usuario(self.trip.termino_contratual)
+        if not inicio or not fim:
+            return
+        self.trip.diarias = [
+            dia
+            for dia in self.trip.diarias
+            if (data := parse_data_usuario(dia.data)) is not None and inicio <= data <= fim
+        ]
+
+    def _intervalo_visao_diarias(self) -> tuple[str | None, str | None]:
+        chave = self._view_period.get()
+        if chave in ("todos", "sem_data"):
+            return self.trip.inicio_contratual, self.trip.termino_contratual
+        from app.reports.period import limites_mes
+
+        return limites_mes(chave)
+
+    def _total_diarias_visao(self) -> float:
+        if self._view_period.get() == "sem_data":
+            return 0.0
+        inicio, fim = self._intervalo_visao_diarias()
+        return self.trip.total_diarias(inicio, fim)
+
+    def _quantidade_diarias_visao(self) -> int:
+        if self._view_period.get() == "sem_data":
+            return 0
+        inicio, fim = self._intervalo_visao_diarias()
+        return self.trip.quantidade_diarias(inicio, fim)
+
+    def _build_tab_diarias(self, aba) -> None:
+        aba.grid_columnconfigure(0, weight=1)
+        aba.grid_rowconfigure(0, weight=1)
+        self.painel_diarias = PainelDiarias(aba, self)
+        self.painel_diarias.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
 
     def _parse_brl_input(self, text: str) -> float | None:
         t = (text or "").strip()
@@ -2069,6 +3035,8 @@ class App(ctk.CTk):
             )
         )
         self._persist()
+        if hasattr(self, "painel_diarias"):
+            self.painel_diarias.recarregar()
         if chave_mudou:
             if messagebox.askyesno(
                 "Chave do projeto",
@@ -2110,6 +3078,121 @@ class App(ctk.CTk):
         except Exception:
             pass
 
+    def _ligar_menu_contexto_lista(self) -> None:
+        def _vazio(event):
+            self._abrir_menu_contexto_lista(event)
+            return "break"
+
+        alvos = [self.list_frame]
+        canvas = getattr(self.list_frame, "_parent_canvas", None)
+        if canvas is not None:
+            alvos.append(canvas)
+        for alvo in alvos:
+            alvo.bind("<Button-3>", _vazio)
+
+    def _abrir_menu_contexto_lista(self, event) -> None:
+        self._mostrar_menu_contexto(event, self._itens_menu_contexto_lista())
+
+    def _abrir_menu_contexto_nota(self, event, rid: str) -> None:
+        self._select_receipt(rid)
+        r = self._get_receipt(rid)
+        if r is None:
+            return
+        self._mostrar_menu_contexto(event, self._itens_menu_contexto_nota(r))
+
+    def _mostrar_menu_contexto(self, event, itens: list[EntradaMenuBarra]) -> None:
+        if self._menu_contexto_notas is not None:
+            self._menu_contexto_notas.fechar()
+        menu = MenuContextoCtk(self, itens)
+        self._menu_contexto_notas = menu
+        menu.abrir(int(event.x_root), int(event.y_root))
+
+    def _itens_menu_contexto_lista(self) -> list[EntradaMenuBarra]:
+        itens = [
+            EntradaMenuBarra("Incluir consumo sem nota…", self._incluir_consumo_sem_nota),
+            EntradaMenuBarra("Atualizar lista de notas", self._scan_folder),
+            EntradaMenuBarra("Ler dados das notas", self._extract_pending),
+            EntradaMenuBarra("Abrir pasta de notas", self._abrir_pasta_notas),
+        ]
+        if self._list_scope.get() == "excluidas":
+            itens.append(EntradaMenuBarra("Voltar às notas do relatório", self._mostrar_notas_ativas))
+        else:
+            if self._so_duplicatas.get():
+                itens.append(EntradaMenuBarra("Mostrar todas as notas", self._mostrar_todas_as_notas))
+            else:
+                itens.append(EntradaMenuBarra("Mostrar só notas repetidas", self._mostrar_so_repetidas))
+        if self._ultima_excluida_id:
+            itens.append(EntradaMenuBarra.sep())
+            itens.append(EntradaMenuBarra("Desfazer última exclusão", self._desfazer_ultima_exclusao))
+        if self._list_scope.get() != "excluidas":
+            itens.append(EntradaMenuBarra.sep())
+            itens.append(EntradaMenuBarra("Ver notas excluídas", self._mostrar_excluidas))
+        return itens
+
+    def _mostrar_notas_ativas(self) -> None:
+        self._list_scope.set("ativas")
+        self._refresh_list()
+        self._set_status("Lista das notas do relatório.")
+
+    def _mostrar_so_repetidas(self) -> None:
+        self._list_scope.set("ativas")
+        self._so_duplicatas.set(True)
+        self._refresh_list()
+
+    def _mostrar_todas_as_notas(self) -> None:
+        self._so_duplicatas.set(False)
+        self._refresh_list()
+
+    def _itens_menu_contexto_nota(self, r: Receipt) -> list[EntradaMenuBarra]:
+        itens: list[EntradaMenuBarra] = []
+        if r.status == ReceiptStatus.EXCLUIDA:
+            itens.append(EntradaMenuBarra("Restaurar esta nota no relatório", lambda rid=r.id: self._restore(rid)))
+            itens.append(EntradaMenuBarra("Ver conversa com a IA…", self._ver_conversa_ia))
+        else:
+            if not r.consumo_sem_nota():
+                itens.append(EntradaMenuBarra("Ler esta nota de novo", self._reextract_selected))
+            itens.append(EntradaMenuBarra("Salvar correções desta nota", self._apply_edits))
+            if r.status == ReceiptStatus.CONFERIDA:
+                itens.append(EntradaMenuBarra("Desfazer confirmação", self._unmark_conferida))
+            else:
+                itens.append(EntradaMenuBarra("Confirmar que esta nota está certa", self._mark_conferida))
+            if not r.consumo_sem_nota():
+                itens.append(EntradaMenuBarra.sep())
+                itens.append(EntradaMenuBarra("Girar à esquerda", lambda: self._rotate(-90)))
+                itens.append(EntradaMenuBarra("Girar à direita", lambda: self._rotate(90)))
+                itens.append(EntradaMenuBarra("Recortar imagem", self._toggle_crop_mode))
+                if self._tem_backup_recorte(r):
+                    itens.append(EntradaMenuBarra("Desfazer recorte", self._undo_crop))
+            if self._nota_pdf_multipagina(r):
+                itens.append(EntradaMenuBarra.sep())
+                itens.append(EntradaMenuBarra("Página anterior", lambda: self._mudar_pagina(-1)))
+                itens.append(EntradaMenuBarra("Próxima página", lambda: self._mudar_pagina(1)))
+                itens.append(EntradaMenuBarra("Páginas desta nota…", self._abrir_paginas_nota))
+                itens.append(EntradaMenuBarra("Separar em várias notas…", self._abrir_dividir_pdf))
+            try:
+                irmaos = [
+                    x
+                    for x in irmaos_do_mesmo_pdf(self.trip, r)
+                    if x.status != ReceiptStatus.EXCLUIDA
+                ]
+            except Exception:
+                irmaos = []
+            if len(irmaos) > 1:
+                itens.append(EntradaMenuBarra("Juntar páginas deste PDF", self._reunir_pdf_selecionado))
+            if not r.consumo_sem_nota():
+                itens.append(EntradaMenuBarra.sep())
+                itens.append(EntradaMenuBarra("Ver conversa com a IA…", self._ver_conversa_ia))
+            if r.id in self._ids_em_duplicata:
+                rotulo_apagar = "Apagar esta nota repetida"
+            elif r.consumo_sem_nota():
+                rotulo_apagar = "Apagar este consumo"
+            else:
+                rotulo_apagar = "Apagar esta nota"
+            itens.append(EntradaMenuBarra(rotulo_apagar, lambda rid=r.id: self._exclude(rid)))
+        itens.append(EntradaMenuBarra.sep())
+        itens.extend(self._itens_menu_contexto_lista())
+        return itens
+
     def _get_receipt(self, rid: str | None = None) -> Receipt | None:
         rid = rid or self.selected_id
         if not rid:
@@ -2119,28 +3202,36 @@ class App(ctk.CTk):
                 return r
         return None
 
-    def _refresh_totais(self) -> None:
-        self._sincronizar_combos_periodo()
-        # Total do cabeçalho: sempre o projeto inteiro (evita achar que "sumiu" dinheiro)
+    def _atualizar_total_cabecalho(self) -> None:
+        """Atualiza só o total do topo, sem redesenhar a prévia."""
         total_proj = self.trip.total_geral()
         periodo = self._view_period.get()
         if periodo == "todos":
             self.lbl_totais.configure(text=f"Total: {format_brl(total_proj)}")
-        else:
-            visao = self._receipts_para_visao(incluir_excluidas=False)
-            sub = 0.0
-            for r in visao:
-                if r.valor is None:
-                    continue
-                try:
-                    sub += float(r.valor)
-                except (TypeError, ValueError):
-                    pass
-            self.lbl_totais.configure(
-                text=f"Total projeto: {format_brl(total_proj)}  ·  Filtro: {format_brl(sub)}"
-            )
+            return
+        visao = self._receipts_para_visao(incluir_excluidas=False)
+        sub = 0.0
+        for r in visao:
+            if r.valor is None:
+                continue
+            try:
+                sub += float(r.valor)
+            except (TypeError, ValueError):
+                pass
+        sub += self._total_diarias_visao()
+        self.lbl_totais.configure(
+            text=f"Total projeto: {format_brl(total_proj)}  ·  Filtro: {format_brl(sub)}"
+        )
+
+    def _refresh_totais(self) -> None:
+        self._sincronizar_combos_periodo()
+        # Total do cabeçalho: sempre o projeto inteiro (evita achar que "sumiu" dinheiro)
+        self._atualizar_total_cabecalho()
         try:
-            self._refresh_previa_visual()
+            if self.tabview.get() == "Prévia visual":
+                self._refresh_previa_visual()
+            else:
+                self._previa_suja = True
         except Exception:
             pass
 
@@ -2148,7 +3239,21 @@ class App(ctk.CTk):
         """Opções do combo de mês: rótulo → chave (todos|sem_data|YYYY-MM)."""
         mapa: dict[str, str] = {"Todos os meses": "todos"}
         valores = ["Todos os meses"]
+        meses: dict[str, tuple[int, float]] = {}
         for am, qtd, tot in resumo_por_mes(self.trip.receipts):
+            meses[am] = (qtd, tot)
+        for dia in self.trip.diarias_marcadas():
+            am = ano_mes_de(dia.data)
+            if not am:
+                continue
+            qtd, tot = meses.get(am, (0, 0.0))
+            valor = 0.0
+            item = next((v for v in self.trip.diaria_valores if v.id == dia.valor_id), None)
+            if item is not None and item.valor is not None:
+                valor = float(item.valor)
+            meses[am] = (qtd, tot + valor)
+        for am in sorted(meses):
+            qtd, tot = meses[am]
             rotulo = f"{rotulo_mes(am)}  ({qtd} · {format_brl(tot)})"
             mapa[rotulo] = am
             valores.append(rotulo)
@@ -2238,15 +3343,23 @@ class App(ctk.CTk):
             base = [r for r in self.trip.receipts if r.status != ReceiptStatus.EXCLUIDA]
         chave = self._view_period.get()
         if chave == "todos":
-            return base
-        if chave == "sem_data":
-            return [r for r in base if not ano_mes_de(r.data)]
-        return [r for r in base if ano_mes_de(r.data) == chave]
+            filtradas = base
+        elif chave == "sem_data":
+            filtradas = [r for r in base if not ano_mes_de(r.data)]
+        else:
+            filtradas = [r for r in base if ano_mes_de(r.data) == chave]
+        if self._so_duplicatas.get() and self._list_scope.get() != "excluidas":
+            filtradas = [r for r in filtradas if r.id in self._ids_em_duplicata]
+        return filtradas
 
     def _atualizar_indice_duplicatas(self) -> None:
         """Recalcula fingerprints; marca em roxo só a nota mais recente de cada grupo."""
         self._dup_grupos = indice_duplicatas(self.trip.receipts)
         self._dup_ids = ids_marcacao_duplicata(self.trip.receipts)
+        ids: set[str] = set()
+        for grupo in self._dup_grupos.values():
+            ids.update(grupo)
+        self._ids_em_duplicata = ids
 
     def _receipt_badge(self, r: Receipt) -> str:
         cond = self._classificar_nota(r)
@@ -2275,7 +3388,7 @@ class App(ctk.CTk):
             return "sem_valor"
         if not r.data:
             return "sem_data"
-        if r.id in self._dup_ids:
+        if r.id in self._ids_em_duplicata:
             return "duplicata"
         if r.status == ReceiptStatus.CONFERIDA:
             return "verificada"
@@ -2291,7 +3404,7 @@ class App(ctk.CTk):
             "erro": ("Erro", COR_NOTA_ERRO, COR_NOTA_BG_ERRO),
             "sem_valor": ("Sem valor", COR_NOTA_SEM_VALOR, COR_NOTA_BG_SEM_VALOR),
             "sem_data": ("Sem data", COR_NOTA_SEM_DATA, COR_NOTA_BG_SEM_DATA),
-            "duplicata": ("Duplicata", COR_NOTA_DUPLICATA, COR_NOTA_BG_DUPLICATA),
+            "duplicata": ("Repetida", COR_NOTA_DUPLICATA, COR_NOTA_BG_DUPLICATA),
             "atencao": ("Revisar", COR_NOTA_ATENCAO, COR_NOTA_BG_ATENCAO),
             "a_verificar": ("A verificar", COR_NOTA_A_VERIFICAR, COR_NOTA_BG_A_VERIFICAR),
             "verificada": ("Verificada", COR_NOTA_VERIFICADA, COR_NOTA_BG_VERIFICADA),
@@ -2305,12 +3418,17 @@ class App(ctk.CTk):
         data = r.data or "sem data"
         if r.data and r.hora:
             data = f"{r.data} {r.hora}"
-        nome = (r.estabelecimento or Path(r.arquivo).name)[:36]
+        nome = r.nome_exibicao()[:36]
         extra = ""
-        if r.origem_pdf and r.pagina:
-            extra = f"  (p{r.pagina}"
-            if r.parte:
-                extra += f".{r.parte}"
+        if r.consumo_sem_nota():
+            extra = "  (sem nota)"
+        rotulo = rotulo_paginas(r)
+        if rotulo:
+            extra = f"  ({rotulo})"
+        elif r.origem_pdf and r.pagina:
+            extra = f"  (página {r.pagina}"
+            if r.parte and r.parte > 1:
+                extra += f", trecho {r.parte}"
             extra += ")"
         return f"{status_txt}  ·  {data}  ·  {valor}  ·  {nome}{extra}"
 
@@ -2334,16 +3452,19 @@ class App(ctk.CTk):
         _, cor_faixa, cor_fundo = self._estilo_nota_lista(r)
         texto_base = self._texto_base_item(r)
         selecionada = r.id == self.selected_id
+        em_dup = r.id in self._ids_em_duplicata and r.status != ReceiptStatus.EXCLUIDA
+        excluida = r.status == ReceiptStatus.EXCLUIDA
         linha = ctk.CTkFrame(
             self.list_frame,
             fg_color=cor_fundo,
             corner_radius=8,
-            height=36,
+            height=42 if (em_dup or excluida) else 36,
             border_width=3 if selecionada else 0,
             border_color=COR_PRIMARIA,
         )
         linha.pack(fill="x", padx=2, pady=2)
         linha.pack_propagate(False)
+        linha._altura_base = 42 if (em_dup or excluida) else 36  # type: ignore[attr-defined]
 
         faixa = ctk.CTkFrame(
             linha,
@@ -2364,15 +3485,48 @@ class App(ctk.CTk):
         )
         lbl.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=4)
 
+        btn_dup = None
+        if em_dup:
+            btn_dup = ctk.CTkButton(
+                linha,
+                text="Excluir esta",
+                width=96,
+                height=26,
+                fg_color=COR_ERRO,
+                hover_color="#b3261e",
+                command=lambda rid=r.id: self._exclude(rid),
+            )
+            btn_dup.pack(side="right", padx=(0, 6), pady=6)
+        elif excluida:
+            btn_dup = ctk.CTkButton(
+                linha,
+                text="Restaurar esta",
+                width=110,
+                height=26,
+                fg_color=COR_SUCESSO,
+                command=lambda rid=r.id: self._restore(rid),
+            )
+            btn_dup.pack(side="right", padx=(0, 6), pady=6)
+
         def _sel(_event=None, rid=r.id):
             self._select_receipt(rid)
 
+        def _menu(event, rid=r.id):
+            self._abrir_menu_contexto_nota(event, rid)
+            return "break"
+
+        alvos_menu = [linha, faixa, lbl]
+        if btn_dup is not None:
+            alvos_menu.append(btn_dup)
         for w in (linha, faixa, lbl):
             w.bind("<Button-1>", _sel)
+        for w in alvos_menu:
+            w.bind("<Button-3>", _menu)
 
         self._list_item_widgets[r.id] = linha
         linha._lbl_nota = lbl  # type: ignore[attr-defined]
         linha._faixa_nota = faixa  # type: ignore[attr-defined]
+        linha._btn_dup = btn_dup  # type: ignore[attr-defined]
         linha._cor_faixa = cor_faixa  # type: ignore[attr-defined]
         linha._texto_base = texto_base  # type: ignore[attr-defined]
 
@@ -2404,7 +3558,7 @@ class App(ctk.CTk):
     def _atualizar_contagem_escopo(self, n_ativas: int, n_excl: int) -> None:
         """Atualiza os rótulos Ativas (N) / Excluídas (N) lado a lado."""
         try:
-            self.radio_scope_ativas.configure(text=f"Ativas ({n_ativas})")
+            self.radio_scope_ativas.configure(text=f"No relatório ({n_ativas})")
             self.radio_scope_excluidas.configure(text=f"Excluídas ({n_excl})")
         except Exception:
             pass
@@ -2416,10 +3570,13 @@ class App(ctk.CTk):
         self.lbl_arquivo.configure(text="Arquivo: —")
         self.lbl_fonte.configure(text="Fonte: —")
         self.lbl_duplicata.configure(text="")
+        self._limpar_painel_duplicata()
         self.lbl_conf.configure(text="Confiança: —")
         self.lbl_zoom.configure(text="—")
         self._update_action_buttons(None)
         self._update_crop_undo_button(None)
+        self._atualizar_acoes_imagem(None)
+        self._atualizar_barra_pdf(None)
 
     def _clear_preview(self, message: str = "") -> None:
         """Limpa o preview sem deixar referência Tk quebrada (pyimage)."""
@@ -2479,17 +3636,26 @@ class App(ctk.CTk):
                 self.btn_desfazer_conferida.pack(fill="x", pady=2)
             else:
                 self.btn_conferida.pack(fill="x", pady=2)
-            self.btn_reextrair.pack(fill="x", pady=2)
-            self.btn_conversa_ia.pack(fill="x", pady=2)
-            self.btn_conversa_ia.configure(
-                state="normal" if tem_ia else "disabled",
-                text="Ver conversa com a IA" if tem_ia else "Ver conversa com a IA (sem dados)",
-            )
+            if not (r and r.consumo_sem_nota()):
+                self.btn_reextrair.pack(fill="x", pady=2)
+                self.btn_conversa_ia.pack(fill="x", pady=2)
+                self.btn_conversa_ia.configure(
+                    state="normal" if tem_ia else "disabled",
+                    text="Ver conversa com a IA" if tem_ia else "Ver conversa com a IA (sem dados)",
+                )
+            if r and r.id in self._ids_em_duplicata:
+                self.btn_excluir.configure(text="Excluir esta nota repetida")
+            elif r and r.consumo_sem_nota():
+                self.btn_excluir.configure(text="Tirar este consumo do relatório")
+            else:
+                self.btn_excluir.configure(text="Tirar esta nota do relatório")
             self.btn_excluir.pack(fill="x", pady=2)
 
     def _refresh_list(self) -> None:
         self._sincronizar_combos_periodo()
         self._atualizar_indice_duplicatas()
+        self._atualizar_banner_duplicatas()
+        self._atualizar_resumo_janela()
 
         mode = self._group_mode.get()
         receipts = self._visible_receipts()
@@ -2498,7 +3664,7 @@ class App(ctk.CTk):
         self._atualizar_contagem_escopo(n_ativas, n_excl)
 
         def sort_key(r: Receipt):
-            return (r.data_ordenacao().isoformat(), r.estabelecimento or Path(r.arquivo).name)
+            return (r.data_ordenacao().isoformat(), r.nome_exibicao())
 
         def _rebuild() -> None:
             for w in self.list_frame.winfo_children():
@@ -2509,12 +3675,16 @@ class App(ctk.CTk):
             self._list_sig = None
             _rebuild()
             if self._list_scope.get() == "excluidas":
-                msg = "Nenhuma nota excluída neste filtro."
+                msg = "Nenhuma nota excluída. As notas tiradas do relatório aparecem aqui para restaurar."
+            elif self._so_duplicatas.get():
+                msg = "Não há notas repetidas neste filtro."
             elif self._view_period.get() != "todos":
                 msg = f"Nenhuma nota em «{self._rotulo_periodo_atual()}»."
             else:
-                msg = "Nenhuma nota ativa."
-            ctk.CTkLabel(self.list_frame, text=msg, text_color=COR_TEXTO_SECUNDARIO).pack(padx=8, pady=12)
+                msg = "Nenhuma nota na lista. Abra a pasta, coloque os arquivos e clique em «2. Atualizar lista»."
+            vazio = ctk.CTkLabel(self.list_frame, text=msg, text_color=COR_TEXTO_SECUNDARIO)
+            vazio.pack(padx=8, pady=12)
+            vazio.bind("<Button-3>", lambda event: (self._abrir_menu_contexto_lista(event), "break")[1])
             return
 
         if mode == "categoria":
@@ -2524,9 +3694,9 @@ class App(ctk.CTk):
                 groups.setdefault(r.categoria, []).append(r)
             ordered: list[Receipt] = []
             for cat in sorted(groups.keys()):
-                ctk.CTkLabel(self.list_frame, text=cat, font=ctk.CTkFont(weight="bold")).pack(
-                    anchor="w", padx=4, pady=(8, 2)
-                )
+                titulo = ctk.CTkLabel(self.list_frame, text=cat, font=ctk.CTkFont(weight="bold"))
+                titulo.pack(anchor="w", padx=4, pady=(8, 2))
+                titulo.bind("<Button-3>", lambda event: (self._abrir_menu_contexto_lista(event), "break")[1])
                 for r in sorted(groups[cat], key=sort_key):
                     self._add_list_item(r)
                     ordered.append(r)
@@ -2537,16 +3707,23 @@ class App(ctk.CTk):
             for r in receipts:
                 groups.setdefault(r.data or "Sem data", []).append(r)
             for d in sorted(groups.keys()):
-                ctk.CTkLabel(self.list_frame, text=d, font=ctk.CTkFont(weight="bold")).pack(
-                    anchor="w", padx=4, pady=(8, 2)
-                )
+                titulo = ctk.CTkLabel(self.list_frame, text=d, font=ctk.CTkFont(weight="bold"))
+                titulo.pack(anchor="w", padx=4, pady=(8, 2))
+                titulo.bind("<Button-3>", lambda event: (self._abrir_menu_contexto_lista(event), "break")[1])
                 for r in sorted(groups[d], key=sort_key):
                     self._add_list_item(r)
             self._list_sig = None
         else:
             ordered = sorted(receipts, key=sort_key)
             ids = tuple(r.id for r in ordered)
-            sig = (mode, self._list_scope.get(), self._view_period.get(), ids)
+            sig = (
+                mode,
+                self._list_scope.get(),
+                self._view_period.get(),
+                bool(self._so_duplicatas.get()),
+                ids,
+                tuple(sorted(self._ids_em_duplicata)),
+            )
             if (
                 sig == self._list_sig
                 and self._list_item_widgets
@@ -2560,33 +3737,49 @@ class App(ctk.CTk):
             for r in ordered:
                 self._add_list_item(r)
             self._list_sig = sig
+        try:
+            largura = max(120, self.notas_paned.sash_coord(0)[0] - 24)
+            self._ajustar_rotulos_lista(largura)
+        except Exception:
+            pass
 
     def _select_receipt(self, rid: str) -> None:
         self.selected_id = rid
         r = self._get_receipt(rid)
         if not r:
             return
+        self._preview_idx = 0
 
-        self.lbl_arquivo.configure(text=f"Arquivo: {Path(r.arquivo).name}")
+        extra_arq = rotulo_paginas(r)
+        if r.consumo_sem_nota():
+            motivo = r.motivo_sem_nota_texto()
+            self.lbl_arquivo.configure(
+                text="Arquivo: sem nota" + (f" — {motivo}" if motivo else "")
+            )
+        else:
+            nome_arq = r.rotulo_arquivo()
+            self.lbl_arquivo.configure(
+                text=f"Arquivo: {nome_arq}" + (f"  ({extra_arq})" if extra_arq else "")
+            )
         fonte_txt = f"Fonte: {r.fonte_extracao or '—'} | Status: {r.status.value}"
         if getattr(r, "cnpj", None):
             fonte_txt += f" | CNPJ {r.cnpj}"
         self.lbl_fonte.configure(text=fonte_txt)
         self.lbl_conf.configure(text=f"Confiança: {r.confianca:.0%}")
 
-        if r.id in self._dup_ids and r.status != ReceiptStatus.EXCLUIDA:
-            n_pares = 0
-            for grupo in self._dup_grupos.values():
-                if r.id in grupo:
-                    n_pares = len(grupo) - 1
-                    break
-            motivo = motivo_duplicata(r)
+        if r.id in self._ids_em_duplicata and r.status != ReceiptStatus.EXCLUIDA:
+            grupo = self._ids_grupo_duplicata(r.id)
             self.lbl_duplicata.configure(
-                text=f"Duplicata (mais recente do grupo): {motivo} — "
-                f"coincide com {n_pares} outra(s) nota(s)."
+                text=(
+                    f"Esta nota está repetida: mesma data, hora, valor e estabelecimento "
+                    f"que {max(0, len(grupo) - 1)} outra(s). "
+                    "Exclua só a cópia que não deve ir ao relatório."
+                )
             )
+            self._montar_painel_duplicata(r, grupo)
         else:
             self.lbl_duplicata.configure(text="")
+            self._limpar_painel_duplicata()
 
         self.ent_valor.delete(0, "end")
         if r.valor is not None:
@@ -2620,6 +3813,8 @@ class App(ctk.CTk):
 
         self._update_action_buttons(r)
         self._update_crop_undo_button(r)
+        self._atualizar_acoes_imagem(r)
+        self._atualizar_barra_pdf(r)
         self._atualizar_destaque_lista()
         self._show_preview(r)
 
@@ -2629,45 +3824,60 @@ class App(ctk.CTk):
             return p
         return (ROOT / p).resolve()
 
+    def _paginas_preview(self, r: Receipt) -> list[int]:
+        if r.consumo_sem_nota():
+            return [1]
+        try:
+            path = self._resolve_path(r.arquivo)
+            total = contar_paginas_arquivo(path) if path.exists() else 1
+        except Exception:
+            total = 1
+        return paginas_efetivas(r, total)
+
+    def _pagina_preview_atual(self, r: Receipt) -> int:
+        pags = self._paginas_preview(r)
+        if not pags:
+            return 1
+        idx = max(0, min(self._preview_idx, len(pags) - 1))
+        self._preview_idx = idx
+        return pags[idx]
+
     def _show_preview(self, r: Receipt) -> None:
         self._exit_crop_mode(silent=True)
+        if r.consumo_sem_nota():
+            motivo = r.motivo_sem_nota_texto() or "Consumo declarado sem comprovante"
+            self._clear_preview(
+                "Consumo sem nota\n\n"
+                f"{motivo}\n"
+                f"{r.nome_exibicao()}\n"
+                f"{r.data or 'sem data'}  ·  {format_brl(r.valor)}\n\n"
+                "Os dados estão na conferência e entram no relatório."
+            )
+            self.lbl_zoom.configure(text="—")
+            self._atualizar_acoes_imagem(r)
+            self._atualizar_barra_pdf(r)
+            return
         path = self._resolve_path(r.arquivo)
         if not path.exists():
             self._clear_preview(f"Arquivo não encontrado:\n{path}")
             self.lbl_zoom.configure(text="—")
+            self._atualizar_barra_pdf(r)
             return
 
         try:
-            if path.suffix.lower() == ".pdf":
-                import pypdfium2 as pdfium
-
-                pdf = pdfium.PdfDocument(str(path))
-                try:
-                    page = pdf[0]
-                    img = page.render(scale=2.0).to_pil()
-                finally:
-                    pdf.close()
-            else:
-                img = Image.open(path)
-                img.load()  # força leitura antes de fechar arquivo
-
-            if img.mode not in ("RGB", "L"):
-                img = img.convert("RGB")
-            elif img.mode == "L":
-                img = img.convert("RGB")
-
-            # Cópia independente — evita imagem "preguiçosa" ligada a arquivo movido/fechado
+            pagina = self._pagina_preview_atual(r)
+            img = carregar_pagina_nota(r, pagina, scale=2.0, aplicar_rotacao=True)
             img = img.copy()
 
-            if r.rotacao:
-                img = img.rotate(-r.rotacao, expand=True)
-
             self._preview_pil = img
+            self._atualizar_barra_pdf(r)
+            self.update_idletasks()
             self._zoom = self._calc_fit_zoom()
             self._fit_zoom = self._zoom
             self._scroll_focus = None
             self._render_preview()
             self._center_preview_view()
+            self._agendar_reenquadrar_previa()
         except Exception as e:
             self._clear_preview(f"Erro ao abrir imagem:\n{e}")
             self.lbl_zoom.configure(text="—")
@@ -2701,28 +3911,31 @@ class App(ctk.CTk):
             pass
 
     def _preview_viewport_size(self) -> tuple[int, int]:
-        """Área útil estável para o fit — NÃO usa o tamanho da imagem/conteúdo.
-
-        Medir o CTkScrollableFrame causa ciclo: imagem menor → área reportada menor →
-        próximo Ajustar encolhe de novo (~1% por clique).
-        """
+        """Área útil estável para o fit — usa o canvas já desenhado, não o tamanho da imagem."""
         self.update_idletasks()
         try:
-            # Largura da coluna central via sashes do PanedWindow (independente da imagem)
+            canvas_w = int(self.preview_canvas.winfo_width())
+            canvas_h = int(self.preview_canvas.winfo_height())
+            if canvas_w >= 80 and canvas_h >= 80:
+                self._viewport_cache = (max(canvas_w - 16, 80), max(canvas_h - 16, 80))
+                return self._viewport_cache
+
             x0, _ = self.notas_paned.sash_coord(0)
             x1, _ = self.notas_paned.sash_coord(1)
             center_w = max(int(x1 - x0), int(self.preview_center.winfo_width()), 200)
             center_h = max(int(self.notas_paned.winfo_height()), int(self.preview_center.winfo_height()), 200)
 
-            chrome = 28  # padding do scroll
-            for bar in (self.preview_rot_bar, self.preview_crop_bar):
-                # reqheight é estável (não muda com o zoom da imagem)
+            chrome = 28
+            for bar in (self.preview_rot_bar, self.preview_pdf_bar, self.preview_crop_bar):
+                try:
+                    if not bar.winfo_ismapped():
+                        continue
+                except Exception:
+                    pass
                 chrome += max(int(bar.winfo_reqheight()), 36) + 10
 
-            w = center_w - 36
-            h = center_h - chrome
-            w = max(w, 200)
-            h = max(h, 200)
+            w = max(center_w - 36, 200)
+            h = max(center_h - chrome, 200)
             self._viewport_cache = (w, h)
             return w, h
         except Exception:
@@ -2736,6 +3949,8 @@ class App(ctk.CTk):
         iw, ih = self._preview_pil.size
         if iw <= 0 or ih <= 0:
             return 1.0
+        if max_w < 120 or max_h < 120:
+            return self._fit_zoom if self._fit_zoom > 0 else 1.0
         zoom = min(max_w / float(iw), max_h / float(ih))
         return max(0.05, min(zoom, 8.0))
 
@@ -2971,16 +4186,13 @@ class App(ctk.CTk):
             messagebox.showinfo("Recortar", "Selecione uma nota com imagem para recortar.")
             return
         r = self._get_receipt()
+        if r and r.consumo_sem_nota():
+            messagebox.showinfo("Recortar", "Este consumo não tem imagem para recortar.")
+            return
         if r and r.status == ReceiptStatus.EXCLUIDA:
             messagebox.showinfo("Recortar", "Restaure a nota antes de recortar.")
             return
         path = self._resolve_path(r.arquivo) if r else None
-        if path and path.suffix.lower() == ".pdf":
-            messagebox.showinfo(
-                "Recortar",
-                "Não é possível recortar PDF diretamente. Use uma página já separada (PNG/JPG).",
-            )
-            return
         self._crop_mode = True
         self._crop_start = None
         self._crop_box = None
@@ -3118,13 +4330,48 @@ class App(ctk.CTk):
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    def _trabalho_dir(self) -> Path:
+        pasta = resolve_path(self.trip.pasta_notas or "notas")
+        d = pasta / "_trabalho"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
     def _tem_backup_recorte(self, r: Receipt | None) -> bool:
-        if not r or not (r.arquivo_pre_recorte or "").strip():
+        if not r:
+            return False
+        try:
+            pagina = str(self._pagina_preview_atual(r))
+            backup_pag = (r.pre_recorte_paginas or {}).get(pagina)
+            if backup_pag and self._resolve_path(backup_pag).exists():
+                return True
+        except Exception:
+            pass
+        if not (r.arquivo_pre_recorte or "").strip():
             return False
         try:
             return self._resolve_path(r.arquivo_pre_recorte).exists()
         except Exception:
             return False
+
+    def _atualizar_acoes_imagem(self, r: Receipt | None) -> None:
+        """Desliga giro e recorte quando o lançamento não tem imagem."""
+        tem_imagem = bool(r and not r.consumo_sem_nota() and r.status != ReceiptStatus.EXCLUIDA)
+        estado = "normal" if tem_imagem else "disabled"
+        for botao in (
+            getattr(self, "btn_girar_esq", None),
+            getattr(self, "btn_girar_dir", None),
+            getattr(self, "btn_crop", None),
+            getattr(self, "btn_zoom_menos", None),
+            getattr(self, "btn_zoom_mais", None),
+            getattr(self, "btn_zoom_ajustar", None),
+            getattr(self, "btn_zoom_100", None),
+        ):
+            if botao is None:
+                continue
+            try:
+                botao.configure(state=estado)
+            except Exception:
+                pass
 
     def _update_crop_undo_button(self, r: Receipt | None = None) -> None:
         r = r or self._get_receipt()
@@ -3140,6 +4387,22 @@ class App(ctk.CTk):
             return
         if self._preview_pil is None:
             return
+        path = self._resolve_path(r.arquivo)
+        if path.suffix.lower() == ".pdf":
+            pagina = self._pagina_preview_atual(r)
+            dest = self._pre_recorte_dir() / f"{r.id}_p{pagina:02d}.png"
+            # Guarda a página original (sem o recorte), já na orientação atual da prévia
+            original = carregar_pagina_nota(r, pagina, scale=2.0, aplicar_rotacao=True)
+            original.convert("RGB").save(dest, format="PNG", optimize=True)
+            try:
+                rel = str(dest.relative_to(ROOT))
+            except ValueError:
+                rel = str(dest)
+            if not r.pre_recorte_paginas:
+                r.pre_recorte_paginas = {}
+            r.pre_recorte_paginas[str(pagina)] = rel
+            return
+
         dest = self._pre_recorte_dir() / f"{r.id}.png"
         self._preview_pil.convert("RGB").save(dest, format="PNG", optimize=True)
         try:
@@ -3157,10 +4420,6 @@ class App(ctk.CTk):
         if not path.exists():
             messagebox.showerror("Recortar", f"Arquivo não encontrado:\n{path}")
             return
-        if path.suffix.lower() == ".pdf":
-            messagebox.showerror("Recortar", "Não é possível sobrescrever PDF. Use a imagem separada.")
-            return
-
         left, top, right, bottom = self._display_to_image_box(self._crop_box)
         if (right - left) < 4 or (bottom - top) < 4:
             messagebox.showwarning("Recortar", "Área de recorte inválida.")
@@ -3170,7 +4429,19 @@ class App(ctk.CTk):
             self._ensure_pre_crop_backup(r)
             cropped = self._preview_pil.crop((left, top, right, bottom)).convert("RGB")
             suffix = path.suffix.lower()
-            if suffix in {".jpg", ".jpeg"}:
+            if suffix == ".pdf":
+                pagina = self._pagina_preview_atual(r)
+                dest = self._trabalho_dir() / f"{r.id}_p{pagina:02d}.png"
+                cropped.save(dest, format="PNG", optimize=True)
+                try:
+                    rel = str(dest.relative_to(ROOT))
+                except ValueError:
+                    rel = str(dest)
+                if not r.arquivo_paginas:
+                    r.arquivo_paginas = {}
+                r.arquivo_paginas[str(pagina)] = rel
+                definir_rotacao_pagina(r, pagina, 0)
+            elif suffix in {".jpg", ".jpeg"}:
                 cropped.save(path, format="JPEG", quality=92, optimize=True)
             elif suffix == ".png":
                 cropped.save(path, format="PNG", optimize=True)
@@ -3185,7 +4456,9 @@ class App(ctk.CTk):
                 except ValueError:
                     r.arquivo = str(out)
 
-            r.rotacao = 0
+            if path.suffix.lower() != ".pdf":
+                r.rotacao = 0
+            invalidar_cache_render()
             r.atualizado_em = datetime.now().isoformat(timespec="seconds")
             if r.status == ReceiptStatus.CONFERIDA:
                 r.status = ReceiptStatus.PENDENTE
@@ -3198,7 +4471,10 @@ class App(ctk.CTk):
             self._render_preview()
             self._center_preview_view()
             self._refresh_list()
+            idx = self._preview_idx
             self._select_receipt(r.id)
+            self._preview_idx = idx
+            self._show_preview(r)
             self._set_status("Recorte aplicado. Use «Desfazer recorte» para voltar à imagem original.")
         except Exception as e:
             messagebox.showerror("Recortar", f"Falha ao salvar recorte:\n{e}")
@@ -3215,30 +4491,39 @@ class App(ctk.CTk):
         if self._crop_mode:
             self._exit_crop_mode(silent=True)
 
-        backup = self._resolve_path(r.arquivo_pre_recorte)
         path = self._resolve_path(r.arquivo)
+        pagina = self._pagina_preview_atual(r)
+        backup_pag = (r.pre_recorte_paginas or {}).get(str(pagina), "")
         try:
-            img = Image.open(backup)
-            img.load()
-            restored = img.convert("RGB")
-            suffix = path.suffix.lower()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if suffix in {".jpg", ".jpeg"}:
-                restored.save(path, format="JPEG", quality=92, optimize=True)
-            elif suffix == ".png":
-                restored.save(path, format="PNG", optimize=True)
-            elif suffix in {".webp", ".bmp", ".tif", ".tiff"}:
-                restored.save(path)
+            if path.suffix.lower() == ".pdf" and backup_pag:
+                if r.arquivo_paginas:
+                    r.arquivo_paginas.pop(str(pagina), None)
+                r.pre_recorte_paginas.pop(str(pagina), None)
+                definir_rotacao_pagina(r, pagina, 0)
+                invalidar_cache_render()
+                restored = carregar_pagina_nota(r, pagina, scale=2.0, aplicar_rotacao=True)
             else:
-                out = path.with_suffix(".png")
-                restored.save(out, format="PNG", optimize=True)
-                try:
-                    r.arquivo = str(out.relative_to(ROOT))
-                except ValueError:
-                    r.arquivo = str(out)
-                path = out
-
-            r.rotacao = 0
+                backup = self._resolve_path(r.arquivo_pre_recorte)
+                img = Image.open(backup)
+                img.load()
+                restored = img.convert("RGB")
+                suffix = path.suffix.lower()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if suffix in {".jpg", ".jpeg"}:
+                    restored.save(path, format="JPEG", quality=92, optimize=True)
+                elif suffix == ".png":
+                    restored.save(path, format="PNG", optimize=True)
+                elif suffix in {".webp", ".bmp", ".tif", ".tiff"}:
+                    restored.save(path)
+                else:
+                    out = path.with_suffix(".png")
+                    restored.save(out, format="PNG", optimize=True)
+                    try:
+                        r.arquivo = str(out.relative_to(ROOT))
+                    except ValueError:
+                        r.arquivo = str(out)
+                    path = out
+                r.rotacao = 0
             r.atualizado_em = datetime.now().isoformat(timespec="seconds")
             if r.status == ReceiptStatus.CONFERIDA:
                 r.status = ReceiptStatus.PENDENTE
@@ -3261,11 +4546,252 @@ class App(ctk.CTk):
         r = self._get_receipt()
         if not r:
             return
-        r.rotacao = (r.rotacao + delta) % 360
+        if r.consumo_sem_nota():
+            messagebox.showinfo("Girar", "Este consumo não tem imagem para girar.")
+            return
+        pagina = self._pagina_preview_atual(r)
+        atual = rotacao_da_pagina(r, pagina)
+        definir_rotacao_pagina(r, pagina, (atual + delta) % 360)
         r.atualizado_em = datetime.now().isoformat(timespec="seconds")
         self._persist()
         self._show_preview(r)
         self._update_crop_undo_button(r)
+
+    def _contar_pdfs_fatiados(self) -> int:
+        grupos: dict[str, int] = {}
+        for r in self.trip.receipts:
+            if r.status == ReceiptStatus.EXCLUIDA or not r.origem_pdf:
+                continue
+            try:
+                chave = str(self._resolve_path(r.origem_pdf))
+            except Exception:
+                continue
+            # Só conta projetos antigos: várias notas apontando ao mesmo PDF de origem
+            # e o arquivo da nota NÃO é o próprio PDF (páginas PNG em _separados).
+            if eh_pdf(r.arquivo):
+                continue
+            grupos[chave] = grupos.get(chave, 0) + 1
+        return sum(1 for n in grupos.values() if n > 1)
+
+    def _nota_pdf_multipagina(self, r: Receipt | None) -> bool:
+        if not r:
+            return False
+        try:
+            path = self._resolve_path(r.arquivo)
+        except Exception:
+            return False
+        if not path.exists() or not eh_pdf(path):
+            return False
+        return contar_paginas_arquivo(path) > 1
+
+    def _atualizar_barra_pdf(self, r: Receipt | None) -> None:
+        mostra = self._nota_pdf_multipagina(r)
+        irmaos = []
+        if r:
+            try:
+                irmaos = [
+                    x
+                    for x in irmaos_do_mesmo_pdf(self.trip, r)
+                    if x.status != ReceiptStatus.EXCLUIDA
+                ]
+            except Exception:
+                irmaos = []
+        reunir = bool(r and len(irmaos) > 1)
+        try:
+            if mostra or reunir:
+                self.preview_pdf_bar.grid()
+            else:
+                self.preview_pdf_bar.grid_remove()
+        except Exception:
+            pass
+        if not r:
+            return
+        pags = self._paginas_preview(r) if mostra else [1]
+        idx = self._preview_idx if mostra else 0
+        estado_nav = "normal" if mostra and len(pags) > 1 else "disabled"
+        try:
+            self.btn_pag_ant.configure(state=estado_nav)
+            self.btn_pag_prox.configure(state=estado_nav)
+            if mostra:
+                pagina = pags[max(0, min(idx, len(pags) - 1))]
+                self.lbl_pagina.configure(text=f"Página {pagina}  ({idx + 1}/{len(pags)})")
+                self.preview_pdf_nav.pack()
+                self.btn_paginas_nota.pack(side="left", padx=3)
+                self.btn_dividir_pdf.pack(side="left", padx=3)
+            else:
+                self.lbl_pagina.configure(text="")
+                self.preview_pdf_nav.pack_forget()
+                self.btn_paginas_nota.pack_forget()
+                self.btn_dividir_pdf.pack_forget()
+            self.btn_paginas_nota.configure(state="normal" if mostra else "disabled")
+            self.btn_dividir_pdf.configure(state="normal" if mostra else "disabled")
+            self.btn_reunir_pdf.configure(state="normal" if reunir else "disabled")
+            if mostra or reunir:
+                self.preview_pdf_acoes.pack(pady=(4, 0))
+            else:
+                self.preview_pdf_acoes.pack_forget()
+            if reunir:
+                self.btn_reunir_pdf.pack(side="left", padx=3)
+            else:
+                self.btn_reunir_pdf.pack_forget()
+        except Exception:
+            pass
+
+    def _mudar_pagina(self, delta: int) -> None:
+        r = self._get_receipt()
+        if not r or not self._nota_pdf_multipagina(r):
+            return
+        if self._crop_mode:
+            self._exit_crop_mode(silent=True)
+        pags = self._paginas_preview(r)
+        if len(pags) <= 1:
+            return
+        self._preview_idx = (self._preview_idx + delta) % len(pags)
+        self._show_preview(r)
+        self._update_crop_undo_button(r)
+
+    def _on_tecla_pagina(self, event=None) -> str | None:
+        if self._busy:
+            return None
+        try:
+            foco = self.focus_get()
+        except Exception:
+            foco = None
+        if self._widget_em_edicao_de_texto(foco):
+            return None
+        try:
+            if self.tabview.get() != "Notas e relatório":
+                return None
+        except Exception:
+            return None
+        if event is not None and getattr(event, "keysym", "") == "Left":
+            self._mudar_pagina(-1)
+            return "break"
+        if event is not None and getattr(event, "keysym", "") == "Right":
+            self._mudar_pagina(1)
+            return "break"
+        return None
+
+    def _abrir_paginas_nota(self) -> None:
+        r = self._get_receipt()
+        if not r:
+            messagebox.showinfo("Páginas", "Selecione uma nota.")
+            return
+        if r.status == ReceiptStatus.EXCLUIDA:
+            messagebox.showinfo("Páginas", "Restaure a nota antes de alterar as páginas.")
+            return
+        if not self._nota_pdf_multipagina(r):
+            messagebox.showinfo(
+                "Páginas",
+                "Esta ação vale para PDF com mais de uma página.\n"
+                "O padrão já é: um arquivo = uma nota.",
+            )
+            return
+
+        def aplicar(paginas: list[int]) -> None:
+            try:
+                aplicar_paginas_usadas(r, paginas)
+            except ValueError as e:
+                messagebox.showerror("Páginas", str(e))
+                return
+            r.fonte_extracao = r.fonte_extracao or ""
+            if r.status == ReceiptStatus.CONFERIDA:
+                r.status = ReceiptStatus.PENDENTE
+            r.atualizado_em = datetime.now().isoformat(timespec="seconds")
+            self._preview_idx = 0
+            self._persist()
+            self._refresh_list()
+            self._select_receipt(r.id)
+            self._set_status("Páginas da nota atualizadas. Reextraia se os dados precisarem ser lidos de novo.")
+
+        def extrair(pagina: int) -> None:
+            try:
+                nova = extrair_pagina_como_nota(self.trip, r, pagina, self.config_data)
+            except ValueError as e:
+                messagebox.showerror("Páginas", str(e))
+                return
+            self._persist()
+            self._refresh_list()
+            self._select_receipt(nova.id)
+            self._set_status(f"Página {pagina} virou uma nota separada. Use Extrair.")
+
+        PdfPaginasDialog(
+            self,
+            r,
+            modo="paginas",
+            on_aplicar_paginas=aplicar,
+            on_extrair_pagina=extrair,
+        )
+
+    def _abrir_dividir_pdf(self) -> None:
+        r = self._get_receipt()
+        if not r:
+            messagebox.showinfo("Dividir PDF", "Selecione uma nota em PDF.")
+            return
+        if r.status == ReceiptStatus.EXCLUIDA:
+            messagebox.showinfo("Dividir PDF", "Restaure a nota antes de dividir.")
+            return
+        if not self._nota_pdf_multipagina(r):
+            messagebox.showinfo(
+                "Dividir PDF",
+                "Só faz sentido dividir um PDF com várias páginas.\n"
+                "Por padrão cada arquivo já entra como uma única nota.",
+            )
+            return
+        if r.fonte_extracao and r.fonte_extracao != "falha":
+            if not messagebox.askyesno(
+                "Dividir PDF",
+                "Esta nota já foi lida. Ao dividir, os dados extraídos serão limpos "
+                "e será preciso extrair de novo.\n\nContinuar?",
+            ):
+                return
+
+        def dividir(grupos: list[list[int]]) -> None:
+            try:
+                criadas = dividir_nota_pdf(self.trip, r, grupos, self.config_data)
+            except ValueError as e:
+                messagebox.showerror("Dividir PDF", str(e))
+                return
+            self._persist()
+            self._refresh_list()
+            self._refresh_totais()
+            self._select_receipt(criadas[0].id)
+            self._set_status(
+                f"PDF dividido em {len(criadas)} nota(s). Use Extrair para ler os dados."
+            )
+
+        PdfPaginasDialog(self, r, modo="dividir", on_dividir=dividir)
+
+    def _reunir_pdf_selecionado(self) -> None:
+        r = self._get_receipt()
+        if not r:
+            messagebox.showinfo("Reunir PDF", "Selecione uma nota.")
+            return
+        irmaos = [
+            x for x in irmaos_do_mesmo_pdf(self.trip, r) if x.status != ReceiptStatus.EXCLUIDA
+        ]
+        if len(irmaos) < 2:
+            messagebox.showinfo(
+                "Reunir PDF",
+                "Não há outras notas ativas geradas a partir deste mesmo PDF.",
+            )
+            return
+        if not messagebox.askyesno(
+            "Reunir PDF",
+            f"Juntar {len(irmaos)} notas deste PDF numa só, com todas as páginas?\n\n"
+            "As outras entradas saem da lista ativa. Os dados lidos serão limpos.",
+        ):
+            return
+        try:
+            principal = reunir_notas_do_pdf(self.trip, r)
+        except ValueError as e:
+            messagebox.showerror("Reunir PDF", str(e))
+            return
+        self._persist()
+        self._refresh_list()
+        self._refresh_totais()
+        self._select_receipt(principal.id)
+        self._set_status("Notas reunidas num único comprovante. Use Extrair.")
 
     def _parse_valor_field(self) -> float | None:
         raw = self.ent_valor.get().strip()
@@ -3409,26 +4935,110 @@ class App(ctk.CTk):
         self._exclude()
         return "break"
 
-    def _exclude(self) -> None:
-        r = self._get_receipt()
+    def _limpar_painel_duplicata(self) -> None:
+        try:
+            for w in self.painel_duplicata.winfo_children():
+                w.destroy()
+            self.painel_duplicata.grid_remove()
+        except Exception:
+            pass
+
+    def _montar_painel_duplicata(self, atual: Receipt, grupo_ids: list[str]) -> None:
+        self._limpar_painel_duplicata()
+        if not grupo_ids:
+            return
+        self.painel_duplicata.grid()
+        ctk.CTkLabel(
+            self.painel_duplicata,
+            text="Cópias deste mesmo comprovante — exclua cada uma se precisar:",
+            anchor="w",
+            justify="left",
+            wraplength=250,
+            font=FONT_DICA,
+        ).pack(fill="x", padx=8, pady=(8, 4))
+        for rid in grupo_ids:
+            outra = self._get_receipt(rid)
+            if not outra:
+                continue
+            linha = ctk.CTkFrame(self.painel_duplicata, fg_color="transparent")
+            linha.pack(fill="x", padx=6, pady=2)
+            nome = Path(outra.arquivo).name
+            marca = " (esta)" if rid == atual.id else ""
+            ctk.CTkLabel(
+                linha,
+                text=f"{nome}{marca}",
+                anchor="w",
+                font=FONT_DICA,
+            ).pack(side="left", fill="x", expand=True)
+            if rid != atual.id:
+                ctk.CTkButton(
+                    linha,
+                    text="Ver",
+                    width=44,
+                    height=24,
+                    command=lambda i=rid: self._select_receipt(i),
+                ).pack(side="right", padx=(4, 0))
+            ctk.CTkButton(
+                linha,
+                text="Excluir esta",
+                width=96,
+                height=24,
+                fg_color=COR_ERRO,
+                hover_color="#b3261e",
+                command=lambda i=rid: self._exclude(i),
+            ).pack(side="right")
+        ctk.CTkLabel(self.painel_duplicata, text="", height=6).pack()
+
+    def _exclude(self, rid: str | None = None) -> None:
+        if self._busy:
+            messagebox.showinfo("Ocupado", "Aguarde a leitura ou o relatório em curso.")
+            return
+        r = self._get_receipt(rid) if rid else self._get_receipt()
         if not r:
             return
         if r.status == ReceiptStatus.EXCLUIDA:
             return
-        if not messagebox.askyesno(
-            "Excluir",
-            "Excluir esta nota do relatório?\n\n"
-            "Ela será movida para a área Excluídas e para a pasta notas/excluidas/.",
-        ):
+        pdf = False
+        if not r.consumo_sem_nota():
+            path_nota = self._resolve_path(r.arquivo)
+            pdf = path_nota.suffix.lower() == ".pdf"
+        repetida = r.id in self._ids_em_duplicata
+        if repetida:
+            msg = (
+                "Excluir só esta nota repetida?\n\n"
+                f"{r.rotulo_arquivo()}\n"
+                "A outra cópia continua no relatório."
+            )
+        elif r.consumo_sem_nota():
+            msg = (
+                "Tirar este consumo do relatório?\n\n"
+                f"{r.nome_exibicao()}\n"
+                "Ele vai para a lista Excluídas e pode ser restaurado."
+            )
+        elif pdf:
+            msg = (
+                "Tirar esta nota do relatório?\n\n"
+                "Ela vai para a lista Excluídas. O PDF permanece na pasta de notas."
+            )
+        else:
+            msg = (
+                "Tirar esta nota do relatório?\n\n"
+                "Ela será movida para a área Excluídas e para a pasta notas/excluidas/."
+            )
+        if not messagebox.askyesno("Excluir esta nota", msg):
             return
 
+        selecionada_antes = self.selected_id
         # Limpa preview ANTES de mover o arquivo (evita imagem ligada ao path antigo)
-        self.selected_id = None
-        self._clear_preview("Movendo nota…")
-        self.update_idletasks()
+        if selecionada_antes == r.id:
+            self.selected_id = None
+            self._clear_preview("Movendo nota…")
+            self.update_idletasks()
 
         try:
-            dest = move_receipt_to_excluded(r, self.config_data, pasta_notas=self.trip.pasta_notas)
+            dest = move_receipt_to_excluded(
+                r, self.config_data, pasta_notas=self.trip.pasta_notas, trip=self.trip
+            )
         except Exception as e:
             messagebox.showerror("Erro ao excluir", str(e))
             self._select_receipt(r.id)
@@ -3437,29 +5047,146 @@ class App(ctk.CTk):
         self._list_scope.set("ativas")
         self._refresh_list()
         self._refresh_totais()
-        self._clear_form_if_needed()
-        self._set_status(f"Nota movida para excluídas: {Path(dest).name}")
+        if selecionada_antes and selecionada_antes != r.id and self._get_receipt(selecionada_antes):
+            self._select_receipt(selecionada_antes)
+        else:
+            self._clear_form_if_needed()
+        self._ultima_excluida_id = r.id
+        self._mostrar_banner_exclusao(r)
+        self._set_status(
+            f"Tirado do relatório: {r.nome_exibicao()}. "
+            "Se foi engano, use «Desfazer exclusão» ou abra «Excluídas — restaurar»."
+        )
 
-    def _restore(self) -> None:
-        r = self._get_receipt()
-        if not r or r.status != ReceiptStatus.EXCLUIDA:
+    def _mostrar_banner_exclusao(self, r: Receipt | None) -> None:
+        try:
+            if r is None:
+                self.banner_exclusao.grid_remove()
+                return
+            nome = r.nome_exibicao()[:42]
+            self.lbl_banner_exclusao.configure(
+                text=f"«{nome}» foi tirada do relatório. Dá para restaurar se foi engano."
+            )
+            self.banner_exclusao.grid()
+        except Exception:
+            pass
+
+    def _mostrar_excluidas(self) -> None:
+        self._list_scope.set("excluidas")
+        self._so_duplicatas.set(False)
+        self.selected_id = None
+        self._refresh_list()
+        excluidas = [x for x in self.trip.receipts if x.status == ReceiptStatus.EXCLUIDA]
+        if excluidas:
+            alvo = self._ultima_excluida_id
+            if not alvo or not any(x.id == alvo for x in excluidas):
+                alvo = excluidas[-1].id
+            self._select_receipt(alvo)
+            self._set_status("Lista de excluídas. Use «Restaurar esta» na nota que deve voltar ao relatório.")
+        else:
+            self._clear_form_if_needed()
+            self._set_status("Não há notas excluídas.")
+
+    def _desfazer_ultima_exclusao(self) -> None:
+        rid = self._ultima_excluida_id
+        if not rid:
+            self._mostrar_excluidas()
             return
-        if not messagebox.askyesno(
-            "Restaurar",
-            "Restaurar esta nota para a lista ativa?\nO arquivo voltará da pasta excluidas/.",
-        ):
+        r = self._get_receipt(rid)
+        if not r or r.status != ReceiptStatus.EXCLUIDA:
+            self._ultima_excluida_id = None
+            self._mostrar_banner_exclusao(None)
+            self._mostrar_excluidas()
+            return
+        self._restore(rid)
+
+    def _on_tecla_desfazer_exclusao(self, event=None) -> str | None:
+        if self._busy:
+            return None
+        try:
+            foco = self.focus_get()
+        except Exception:
+            foco = None
+        if self._widget_em_edicao_de_texto(foco):
+            return None
+        try:
+            if self.tabview.get() != "Notas e relatório":
+                return None
+        except Exception:
+            return None
+        if not self._ultima_excluida_id:
+            return None
+        self._desfazer_ultima_exclusao()
+        return "break"
+
+    def _restore(self, rid: str | None = None) -> None:
+        if self._busy:
+            messagebox.showinfo("Ocupado", "Aguarde a leitura ou o relatório em curso.")
+            return
+        r = self._get_receipt(rid) if rid else self._get_receipt()
+        if not r or r.status != ReceiptStatus.EXCLUIDA:
+            if not rid:
+                messagebox.showinfo(
+                    "Restaurar",
+                    "Abra «Excluídas — restaurar», selecione a nota e clique em «Restaurar esta».",
+                )
             return
         try:
             dest = restore_receipt_from_excluded(r, self.config_data, pasta_notas=self.trip.pasta_notas)
         except Exception as e:
             messagebox.showerror("Erro ao restaurar", str(e))
             return
+        if self._ultima_excluida_id == r.id:
+            self._ultima_excluida_id = None
+            self._mostrar_banner_exclusao(None)
         self._persist()
         self._list_scope.set("ativas")
         self._refresh_list()
         self._refresh_totais()
         self._select_receipt(r.id)
-        self._set_status(f"Nota restaurada: {Path(dest).name}")
+        nome_volta = r.nome_exibicao() if r.consumo_sem_nota() else Path(dest).name
+        self._set_status(f"Nota restaurada no relatório: {nome_volta}")
+
+    def _incluir_consumo_sem_nota(self) -> None:
+        if self._busy:
+            messagebox.showinfo("Ocupado", "Aguarde a leitura ou o relatório em curso.")
+            return
+        if not self.trip.pasta_raiz:
+            messagebox.showinfo("Consumo sem nota", "Abra ou crie um projeto antes de incluir um consumo.")
+            return
+        dlg = ConsumoSemNotaDialog(self, self.categorias)
+        self.wait_window(dlg)
+        dados = getattr(dlg, "resultado", None)
+        if not dados:
+            return
+        receipt = Receipt(
+            id=str(uuid.uuid4()),
+            arquivo="",
+            valor=dados["valor"],
+            data=dados["data"],
+            hora=dados.get("hora") or "",
+            estabelecimento=dados["estabelecimento"],
+            categoria=dados.get("categoria") or "Outros",
+            moeda=self.config_data.get("moeda", "BRL"),
+            confianca=1.0,
+            status=ReceiptStatus.PENDENTE,
+            observacoes=dados.get("observacoes") or "",
+            fonte_extracao="manual",
+            sem_comprovante=True,
+            motivo_sem_comprovante=dados.get("motivo") or "",
+        )
+        atualizar_hash_conteudo(receipt)
+        self.trip.receipts.append(receipt)
+        self._persist()
+        self._list_scope.set("ativas")
+        self._so_duplicatas.set(False)
+        self._refresh_list()
+        self._refresh_totais()
+        self._select_receipt(receipt.id)
+        self._set_status(
+            f"Consumo sem nota incluído: {receipt.nome_exibicao()} · {format_brl(receipt.valor)}. "
+            "Confira os dados e confirme."
+        )
 
     def _scan_folder(self) -> None:
         if self._busy:
@@ -3469,9 +5196,15 @@ class App(ctk.CTk):
             messagebox.showinfo("Escanear", "Abra ou crie um projeto antes de escanear notas.")
             return
         novos = self._sync_novas_notas()
-        de_pdf = sum(1 for r in novos if r.origem_pdf)
-        extra = f" ({de_pdf} separada(s) de PDF)" if de_pdf else ""
-        self._set_status(f"Varredura concluída. {len(novos)} novo(s) arquivo(s){extra}.")
+        de_pdf = sum(1 for r in novos if eh_pdf(r.arquivo))
+        extra = f" ({de_pdf} PDF, cada um como uma nota)" if de_pdf else ""
+        n_fatiados = self._contar_pdfs_fatiados()
+        aviso = (
+            f" {n_fatiados} PDF(s) antigo(s) ainda separado(s) — use «Reunir PDF» se for a mesma nota."
+            if n_fatiados
+            else ""
+        )
+        self._set_status(f"Varredura concluída. {len(novos)} novo(s) arquivo(s){extra}.{aviso}")
 
     def _extract_pending(self) -> None:
         if self._busy:
@@ -3489,13 +5222,18 @@ class App(ctk.CTk):
         pendentes = [
             r
             for r in self.trip.receipts
-            if r.status != ReceiptStatus.EXCLUIDA and (not r.fonte_extracao or r.fonte_extracao == "falha")
+            if r.status != ReceiptStatus.EXCLUIDA
+            and not r.consumo_sem_nota()
+            and (not r.fonte_extracao or r.fonte_extracao == "falha")
         ]
         if not pendentes:
             pendentes = [
                 r
                 for r in self.trip.receipts
-                if r.status == ReceiptStatus.PENDENTE and r.valor is None and not r.data
+                if r.status == ReceiptStatus.PENDENTE
+                and not r.consumo_sem_nota()
+                and r.valor is None
+                and not r.data
             ]
         if not pendentes:
             ativas = [r for r in self.trip.receipts if r.status != ReceiptStatus.EXCLUIDA]
@@ -3509,13 +5247,20 @@ class App(ctk.CTk):
                 "(Útil para atualizar hora e demais campos.)",
             ):
                 return
-            self._run_extraction(ativas)
+            ativas_com_nota = [r for r in ativas if not r.consumo_sem_nota()]
+            if not ativas_com_nota:
+                messagebox.showinfo("Extrair", "Não há notas com arquivo para extrair.")
+                return
+            self._run_extraction(ativas_com_nota)
             return
         self._run_extraction(pendentes)
 
     def _reextract_selected(self) -> None:
         r = self._get_receipt()
         if not r:
+            return
+        if r.consumo_sem_nota():
+            messagebox.showinfo("Ler dados", "Este consumo não tem nota para ler.")
             return
         self._run_extraction([r])
 
@@ -3532,8 +5277,12 @@ class App(ctk.CTk):
     def _run_extraction(self, receipts: list[Receipt]) -> None:
         if self._busy:
             return
+        receipts = [r for r in receipts if not r.consumo_sem_nota()]
+        if not receipts:
+            messagebox.showinfo("Extrair", "Não há notas com arquivo para extrair.")
+            return
         self._busy = True
-        self.progress.set(0)
+        self._set_progress(0)
         motor = (load_user_settings().get("motor") or "local").strip().lower()
         workers = parallel_extraction_workers(motor)
         workers = max(1, min(workers, len(receipts)))
@@ -3543,7 +5292,7 @@ class App(ctk.CTk):
             else ""
         )
         self._set_status(
-            f"Extraindo {len(receipts)} nota(s) ({motor_label(motor)}{paralelo_txt})…"
+            f"Lendo dados de {len(receipts)} nota(s) com {motor_label(motor)}{paralelo_txt}…"
         )
 
         cfg = deepcopy(self.config_data)
@@ -3577,7 +5326,7 @@ class App(ctk.CTk):
                 try:
                     path = self._resolve_path(r.arquivo)
                     try:
-                        result = extract_receipt(path, cfg)
+                        result = extract_receipt(path, cfg, receipt=r)
                         r.valor = result.get("valor")
                         r.data = result.get("data")
                         r.hora = result.get("hora") or ""
@@ -3699,11 +5448,13 @@ class App(ctk.CTk):
         trip_snap = deepcopy(self.trip)
         cfg = deepcopy(self.config_data)
         self._busy = True
-        self._set_status("Gerando relatório…")
+        self._set_progress(0)
+        self._set_status("Gerando o relatório. Aguarde…")
 
         def worker() -> None:
             gerados: list[Path] = []
             erros: list[str] = []
+            avisos: list[str] = []
             try:
                 out_root.mkdir(parents=True, exist_ok=True)
                 for i, escopo in enumerate(escopos, start=1):
@@ -3715,18 +5466,29 @@ class App(ctk.CTk):
                         ),
                     )
                     try:
-                        pasta = exportar_pacote(trip_snap, out_root, escopo, cfg)
+                        pasta, aviso = exportar_pacote(trip_snap, out_root, escopo, cfg)
                         gerados.append(pasta)
+                        if aviso:
+                            avisos.append(aviso)
                     except Exception as e:
                         erros.append(f"{rotulo}: {e}")
             except Exception as e:
                 erros.append(str(e))
-            self.after(0, lambda g=gerados, e=erros: self._on_generate_done(g, e, out_root))
+            self.after(
+                0,
+                lambda g=gerados, e=erros, a=avisos: self._on_generate_done(g, e, out_root, a),
+            )
 
         self._bg_thread = threading.Thread(target=worker, daemon=True)
         self._bg_thread.start()
 
-    def _on_generate_done(self, gerados: list[Path], erros: list[str], out_root: Path) -> None:
+    def _on_generate_done(
+        self,
+        gerados: list[Path],
+        erros: list[str],
+        out_root: Path,
+        avisos: list[str] | None = None,
+    ) -> None:
         try:
             if not self.winfo_exists():
                 return
@@ -3738,14 +5500,19 @@ class App(ctk.CTk):
         except Exception:
             pass
         pasta_idx = pasta_relatorios(out_root)
+        self._set_progress(1 if gerados else 0)
         if gerados and not erros:
-            self._set_status(f"{len(gerados)} relatório(s) em {pasta_idx}")
+            self._set_status(f"Relatório pronto: {len(gerados)} arquivo(s) em {pasta_idx}")
             linhas = "\n".join(f"• {p.name}" for p in gerados)
+            extra = ""
+            if avisos:
+                extra = "\n\n" + "\n".join(avisos)
             messagebox.showinfo(
                 "Concluído",
                 f"{len(gerados)} relatório(s) gerado(s).\n\n"
                 f"{linhas}\n\n"
-                f"Pasta: {pasta_idx}",
+                f"Pasta: {pasta_idx}"
+                f"{extra}",
             )
             if messagebox.askyesno("Abrir pasta", "Abrir a pasta de relatórios agora?"):
                 abrir_pasta_no_explorer(gerados[-1] if len(gerados) == 1 else pasta_idx)
@@ -3767,6 +5534,9 @@ class App(ctk.CTk):
         dlg.minsize(560, 480)
         dlg.transient(self)
         dlg.grab_set()
+        from app.gui.janela import agendar_encaixe_dialogo
+
+        agendar_encaixe_dialogo(dlg)
 
         resultado: list[EscopoRelatorio] | None = None
         modo_var = tk.StringVar(value="completo")
@@ -3790,7 +5560,7 @@ class App(ctk.CTk):
             frame,
             text=(
                 f"{len(ativos)} nota(s) ativas · Total projeto {format_brl(self.trip.total_geral())}.\n"
-                "Pastas em output/ (ex.: RDV_2026-04-04_a_2026-04-10). Regenerar o mesmo período substitui essa pasta."
+                "Pastas em output/ (ex.: RDV_2026-04-04_a_2026-04-10). Regenerar o mesmo período atualiza essa pasta, mesmo se ela estiver aberta no Explorador."
             ),
             font=FONT_DICA,
             text_color=COR_TEXTO_SECUNDARIO,
@@ -4009,8 +5779,8 @@ class App(ctk.CTk):
                 return
         except Exception:
             return
-        self.progress.set(done / max(total, 1))
-        self._set_status(f"Extraindo… {done}/{total}")
+        self._set_progress(done / max(total, 1))
+        self._set_status(f"Lendo notas… {done} de {total} concluída(s).")
 
     def _on_extract_done(self, erros: list[str] | None = None) -> None:
         try:
@@ -4024,7 +5794,7 @@ class App(ctk.CTk):
         self._refresh_totais()
         if self.selected_id:
             self._select_receipt(self.selected_id)
-        n_dup = len(self._dup_ids)
+        n_dup = len(self._ids_em_duplicata)
         if erros:
             amostra = "\n".join(erros[:8])
             extra = f"\n… e mais {len(erros) - 8}" if len(erros) > 8 else ""
@@ -4033,12 +5803,16 @@ class App(ctk.CTk):
                 f"{len(erros)} nota(s) falharam:\n\n{amostra}{extra}",
             )
         if n_dup:
-            self._set_status(f"Extração concluída. Atenção: {n_dup} nota(s) duplicada(s) detectada(s).")
+            self._set_status(
+                f"Leitura concluída. Há {n_dup} nota(s) repetida(s). "
+                "Use «Excluir esta» em cada cópia que não deve ir ao relatório."
+            )
         elif erros:
-            self._set_status(f"Extração concluída com {len(erros)} falha(s).")
+            self._set_status(f"Leitura concluída com {len(erros)} falha(s).")
         else:
-            self._set_status("Extração concluída. Confira os valores.")
-        self.progress.set(1)
+            self._set_status("Leitura concluída. Confira os valores e confirme cada nota.")
+        self._set_progress(1)
+        self._atualizar_resumo_janela()
 
 
 def run() -> None:

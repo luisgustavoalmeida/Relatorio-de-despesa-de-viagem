@@ -24,10 +24,9 @@ class SplitPiece:
 
 
 def render_pdf_pages(pdf_path: Path, scale: float = 2.0) -> list[Image.Image]:
-    import pypdfium2 as pdfium
+    from app.ocr.pdfium_doc import documento_pdf
 
-    pdf = pdfium.PdfDocument(str(pdf_path))
-    try:
+    with documento_pdf(pdf_path) as pdf:
         pages: list[Image.Image] = []
         for i in range(len(pdf)):
             page = pdf[i]
@@ -36,8 +35,6 @@ def render_pdf_pages(pdf_path: Path, scale: float = 2.0) -> list[Image.Image]:
                 pil = pil.convert("RGB")
             pages.append(pil)
         return pages
-    finally:
-        pdf.close()
 
 
 def _find_gap_splits(
@@ -178,11 +175,10 @@ def split_pdf_to_images(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    import pypdfium2 as pdfium
+    from app.ocr.pdfium_doc import documento_pdf
 
-    pdf = pdfium.PdfDocument(str(pdf_path))
     pieces: list[SplitPiece] = []
-    try:
+    with documento_pdf(pdf_path) as pdf:
         total_paginas = len(pdf)
         for page_idx in range(1, total_paginas + 1):
             page = pdf[page_idx - 1]
@@ -213,8 +209,6 @@ def split_pdf_to_images(
                     )
                 )
             del page_img
-    finally:
-        pdf.close()
 
     # Marcador para não reprocessar sem necessidade
     marker = output_dir / ".split_ok"

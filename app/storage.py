@@ -8,7 +8,7 @@ from pathlib import Path
 from app.config import ROOT, load_config, resolve_path
 from app.models.receipt import Receipt, ReceiptStatus
 from app.models.trip import Trip
-from app.ocr.pdf_splitter import pdf_ja_separado, split_pdf_to_images
+from app.ocr.paginas_nota import contar_paginas_arquivo, eh_pdf
 
 
 def save_trip(trip: Trip) -> Path:
@@ -28,7 +28,7 @@ def _to_rel(path: Path) -> str:
         return str(path.resolve())
 
 
-_SKIP_DIRS_NOTAS = {"excluidas", "_pre_recorte"}
+_SKIP_DIRS_NOTAS = {"excluidas", "_pre_recorte", "_trabalho"}
 
 
 def _walk_files(pasta: Path, skip_dirs: set[str]) -> list[Path]:
@@ -96,16 +96,58 @@ def _resolve_arquivo(arquivo: str) -> Path:
     return (ROOT / p).resolve()
 
 
-def move_receipt_to_excluded(receipt: Receipt, config: dict | None = None, pasta_notas: str | Path | None = None) -> Path:
-    """Move o arquivo da nota para a pasta excluidas/ e atualiza o receipt."""
+def arquivo_compartilhado(trip: Trip, receipt: Receipt) -> bool:
+    """True se outra nota ainda aponta para o mesmo arquivo (PDF dividido)."""
+    if not receipt.arquivo:
+        return False
+    try:
+        alvo = _resolve_arquivo(receipt.arquivo)
+    except Exception:
+        return False
+    for outro in trip.receipts:
+        if outro.id == receipt.id or not outro.arquivo:
+            continue
+        try:
+            if _resolve_arquivo(outro.arquivo) == alvo:
+                return True
+        except Exception:
+            continue
+        if outro.origem_pdf:
+            try:
+                if _resolve_arquivo(outro.origem_pdf) == alvo:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def move_receipt_to_excluded(
+    receipt: Receipt,
+    config: dict | None = None,
+    pasta_notas: str | Path | None = None,
+    *,
+    trip: Trip | None = None,
+) -> Path:
+    """Move o arquivo da nota para a pasta excluidas/ e atualiza o receipt.
+
+    PDFs (e arquivos partilhados por várias notas) ficam no sítio: só o estado muda.
+    """
     import shutil
 
     cfg = config or load_config()
+    if receipt.consumo_sem_nota():
+        receipt.status = ReceiptStatus.EXCLUIDA
+        receipt.atualizado_em = datetime.now().isoformat(timespec="seconds")
+        return Path()
+
     src = _resolve_arquivo(receipt.arquivo)
     dest_dir = excluded_dir(cfg, pasta_notas=pasta_notas)
 
     if not receipt.arquivo_original:
         receipt.arquivo_original = receipt.arquivo
+
+    compartilhado = bool(trip and arquivo_compartilhado(trip, receipt))
+    pdf = src.suffix.lower() == ".pdf" or (receipt.arquivo or "").lower().endswith(".pdf")
 
     if not src.exists():
         # Arquivo já sumiu; só marca como excluída mantendo caminho
@@ -121,6 +163,11 @@ def move_receipt_to_excluded(receipt: Receipt, config: dict | None = None, pasta
             return src
     except Exception:
         pass
+
+    if pdf or compartilhado:
+        receipt.status = ReceiptStatus.EXCLUIDA
+        receipt.atualizado_em = datetime.now().isoformat(timespec="seconds")
+        return src
 
     dest = _unique_dest(dest_dir, src.name)
     shutil.move(str(src), str(dest))
@@ -139,6 +186,11 @@ def restore_receipt_from_excluded(
     import shutil
 
     cfg = config or load_config()
+    if receipt.consumo_sem_nota():
+        receipt.status = ReceiptStatus.PENDENTE
+        receipt.atualizado_em = datetime.now().isoformat(timespec="seconds")
+        return Path()
+
     src = _resolve_arquivo(receipt.arquivo)
 
     if receipt.arquivo_original:
@@ -149,6 +201,19 @@ def restore_receipt_from_excluded(
     else:
         base_notas = resolve_path(str(pasta_notas or cfg["pastas"]["notas"]))
         dest = _unique_dest(base_notas, src.name)
+
+    # PDF / arquivo que não foi movido: só reativa a nota
+    if src.exists() and receipt.arquivo_original:
+        try:
+            original = _resolve_arquivo(receipt.arquivo_original)
+            if src.resolve() == original.resolve() or src.suffix.lower() == ".pdf":
+                receipt.arquivo = receipt.arquivo_original or receipt.arquivo
+                receipt.arquivo_original = ""
+                receipt.status = ReceiptStatus.PENDENTE
+                receipt.atualizado_em = datetime.now().isoformat(timespec="seconds")
+                return _resolve_arquivo(receipt.arquivo)
+        except Exception:
+            pass
 
     if src.exists() and src.resolve() != dest.resolve():
         shutil.move(str(src), str(dest))
@@ -180,95 +245,223 @@ def separated_dir_for(pdf_path: Path, pasta_notas: Path) -> Path:
     return pasta_notas / "_separados" / pdf_path.stem
 
 
+def _pdf_ja_no_projeto(trip: Trip, pdf_res: Path) -> bool:
+    """True se o PDF já gerou nota (inteira ou páginas de projetos antigos)."""
+    for r in trip.receipts:
+        if r.arquivo:
+            try:
+                if _resolve_arquivo(r.arquivo) == pdf_res:
+                    return True
+            except Exception:
+                pass
+        if r.origem_pdf:
+            try:
+                if _resolve_arquivo(r.origem_pdf) == pdf_res:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def process_pdfs_in_folder(trip: Trip, config: dict | None = None) -> tuple[list[Receipt], int]:
-    """Separa PDFs em notas individuais e cria receipts correspondentes."""
+    """Registra cada PDF como UMA nota. A divisão fica a cargo do usuário."""
     cfg = config or load_config()
     pasta = resolve_path(trip.pasta_notas)
-    detectar = bool(cfg.get("pdf", {}).get("detectar_multiplas_na_pagina", True))
-    scale = float(cfg.get("pdf", {}).get("escala_render", 2.0))
-
-    existentes_arquivos = {_resolve_arquivo(r.arquivo) for r in trip.receipts if r.arquivo}
-    origens_ja = {_resolve_arquivo(r.origem_pdf) for r in trip.receipts if r.origem_pdf}
-
 
     novos: list[Receipt] = []
     pdfs_processados = 0
 
     for pdf in list_source_pdfs(pasta, cfg):
         pdf_res = pdf.resolve()
-        out_dir = separated_dir_for(pdf, pasta)
-
-        # Já processado neste projeto?
-        if pdf_res in origens_ja and pdf_ja_separado(out_dir, pdf):
+        if _pdf_ja_no_projeto(trip, pdf_res):
             continue
 
-        # Se pasta de separados existe e está ok, só registra imagens faltantes
-        if pdf_ja_separado(out_dir, pdf):
-            pieces_paths = sorted(out_dir.glob("p*.png"))
-            pieces_meta = None
-        else:
-            pieces = split_pdf_to_images(
-                pdf,
-                out_dir,
-                detectar_multiplas_na_pagina=detectar,
-                scale=scale,
-            )
-            pieces_paths = [p.path for p in pieces]
-            pieces_meta = pieces
-            pdfs_processados += 1
-
-        for idx, img_path in enumerate(pieces_paths):
-            resolved = img_path.resolve()
-            if resolved in existentes_arquivos:
-                continue
-            pagina = None
-            parte = None
-            if pieces_meta is not None:
-                pagina = pieces_meta[idx].pagina
-                parte = pieces_meta[idx].parte
-            else:
-                # Recupera pXX ou pXX_nYY do nome
-                stem = img_path.stem
-                try:
-                    if "_n" in stem:
-                        p_part, n_part = stem.split("_n", 1)
-                        pagina = int(p_part.lstrip("p"))
-                        parte = int(n_part)
-                    else:
-                        pagina = int(stem.lstrip("p"))
-                        parte = 1
-                except ValueError:
-                    pass
-
-            obs = ""
-            if pagina is not None:
-                obs = f"Separado de {pdf.name} (página {pagina}"
-                multi = False
-                if pieces_meta is not None and pieces_meta[idx].total_partes_pagina > 1:
-                    multi = True
-                elif parte is not None and parte > 1:
-                    multi = True
-                if multi and parte is not None:
-                    obs += f", nota {parte}"
-                obs += ")"
-
-            receipt = Receipt(
-                id=str(uuid.uuid4()),
-                arquivo=_to_rel(resolved),
-                categoria="Outros",
-                moeda=cfg.get("moeda", "BRL"),
-                status=ReceiptStatus.PENDENTE,
-                origem_pdf=_to_rel(pdf_res),
-                pagina=pagina,
-                parte=parte,
-                observacoes=obs,
-            )
-            trip.receipts.append(receipt)
-            novos.append(receipt)
-            existentes_arquivos.add(resolved)
-            origens_ja.add(pdf_res)
+        receipt = Receipt(
+            id=str(uuid.uuid4()),
+            arquivo=_to_rel(pdf_res),
+            categoria="Outros",
+            moeda=cfg.get("moeda", "BRL"),
+            status=ReceiptStatus.PENDENTE,
+            origem_pdf=_to_rel(pdf_res),
+        )
+        trip.receipts.append(receipt)
+        novos.append(receipt)
+        pdfs_processados += 1
 
     return novos, pdfs_processados
+
+
+def aplicar_paginas_usadas(receipt: Receipt, paginas: list[int], total: int | None = None) -> None:
+    """Define as páginas da nota. Lista completa (ou vazia) volta ao padrão «todas»."""
+    if total is None:
+        try:
+            total = contar_paginas_arquivo(_resolve_arquivo(receipt.arquivo))
+        except Exception:
+            total = 1
+    limpas: list[int] = []
+    for p in paginas:
+        try:
+            n = int(p)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= max(1, total) and n not in limpas:
+            limpas.append(n)
+    if not limpas:
+        raise ValueError("A nota precisa de pelo menos uma página.")
+    if limpas == list(range(1, max(1, total) + 1)):
+        receipt.paginas_usadas = []
+    else:
+        receipt.paginas_usadas = limpas
+    receipt.pagina = limpas[0] if len(limpas) == 1 else None
+    receipt.atualizado_em = datetime.now().isoformat(timespec="seconds")
+
+
+def _novo_receipt_pdf(
+    trip: Trip,
+    pdf_res: Path,
+    paginas: list[int],
+    cfg: dict,
+    *,
+    origem: Receipt | None = None,
+) -> Receipt:
+    receipt = Receipt(
+        id=str(uuid.uuid4()),
+        arquivo=_to_rel(pdf_res),
+        categoria=(origem.categoria if origem else "Outros") or "Outros",
+        moeda=cfg.get("moeda", "BRL"),
+        status=ReceiptStatus.PENDENTE,
+        origem_pdf=_to_rel(pdf_res),
+        observacoes=(origem.observacoes if origem else "") or "",
+    )
+    aplicar_paginas_usadas(receipt, paginas)
+    trip.receipts.append(receipt)
+    return receipt
+
+
+def dividir_nota_pdf(
+    trip: Trip,
+    receipt: Receipt,
+    grupos: list[list[int]],
+    config: dict | None = None,
+) -> list[Receipt]:
+    """Divide uma nota-PDF em várias, cada grupo de páginas vira uma nota."""
+    cfg = config or load_config()
+    path = _resolve_arquivo(receipt.arquivo)
+    if not eh_pdf(path) and not (receipt.origem_pdf and eh_pdf(_resolve_arquivo(receipt.origem_pdf))):
+        raise ValueError("Só é possível dividir um PDF.")
+    pdf_res = path if eh_pdf(path) else _resolve_arquivo(receipt.origem_pdf)
+    total = contar_paginas_arquivo(pdf_res)
+
+    grupos_ok: list[list[int]] = []
+    vistos: set[int] = set()
+    for grupo in grupos:
+        limpo: list[int] = []
+        for p in grupo:
+            n = int(p)
+            if 1 <= n <= total and n not in vistos:
+                limpo.append(n)
+                vistos.add(n)
+        if limpo:
+            grupos_ok.append(limpo)
+    if len(grupos_ok) < 2:
+        raise ValueError("Para dividir, forme pelo menos duas notas com páginas.")
+
+    # A nota atual fica com o primeiro grupo
+    aplicar_paginas_usadas(receipt, grupos_ok[0], total)
+    receipt.arquivo = _to_rel(pdf_res)
+    receipt.origem_pdf = _to_rel(pdf_res)
+    receipt.fonte_extracao = ""
+    receipt.valor = None
+    receipt.data = None
+    receipt.hora = ""
+    receipt.hash_conteudo = ""
+    receipt.status = ReceiptStatus.PENDENTE
+
+    criadas = [receipt]
+    for grupo in grupos_ok[1:]:
+        criadas.append(_novo_receipt_pdf(trip, pdf_res, grupo, cfg, origem=receipt))
+    return criadas
+
+
+def extrair_pagina_como_nota(
+    trip: Trip,
+    receipt: Receipt,
+    pagina: int,
+    config: dict | None = None,
+) -> Receipt:
+    """Tira uma página da nota atual e cria outra nota só com ela."""
+    cfg = config or load_config()
+    path = _resolve_arquivo(receipt.arquivo)
+    pdf_res = path if eh_pdf(path) else _resolve_arquivo(receipt.origem_pdf or receipt.arquivo)
+    if not eh_pdf(pdf_res):
+        raise ValueError("Esta nota não é um PDF.")
+    total = contar_paginas_arquivo(pdf_res)
+    usadas = list(receipt.paginas_usadas) or list(range(1, total + 1))
+    pagina = int(pagina)
+    if pagina not in usadas:
+        raise ValueError(f"A página {pagina} não faz parte desta nota.")
+    if len(usadas) <= 1:
+        raise ValueError("A nota só tem uma página; não há o que separar.")
+    restantes = [p for p in usadas if p != pagina]
+    aplicar_paginas_usadas(receipt, restantes, total)
+    receipt.fonte_extracao = ""
+    receipt.status = ReceiptStatus.PENDENTE
+    return _novo_receipt_pdf(trip, pdf_res, [pagina], cfg, origem=receipt)
+
+
+def irmaos_do_mesmo_pdf(trip: Trip, receipt: Receipt) -> list[Receipt]:
+    origem = receipt.origem_pdf or (receipt.arquivo if eh_pdf(receipt.arquivo) else "")
+    if not origem:
+        return [receipt]
+    try:
+        alvo = _resolve_arquivo(origem)
+    except Exception:
+        return [receipt]
+    grupo: list[Receipt] = []
+    for r in trip.receipts:
+        cand = r.origem_pdf or (r.arquivo if r.arquivo and eh_pdf(r.arquivo) else "")
+        if not cand:
+            continue
+        try:
+            if _resolve_arquivo(cand) == alvo:
+                grupo.append(r)
+        except Exception:
+            continue
+    return grupo or [receipt]
+
+
+def reunir_notas_do_pdf(trip: Trip, receipt: Receipt) -> Receipt:
+    """Junta de novo as notas geradas do mesmo PDF numa só, com todas as páginas."""
+    grupo = [r for r in irmaos_do_mesmo_pdf(trip, receipt) if r.status != ReceiptStatus.EXCLUIDA]
+    if len(grupo) < 2:
+        raise ValueError("Não há outras notas deste PDF para reunir.")
+    origem = receipt.origem_pdf or receipt.arquivo
+    pdf_res = _resolve_arquivo(origem)
+    if not pdf_res.exists() or not eh_pdf(pdf_res):
+        raise ValueError("O PDF original não foi encontrado.")
+
+    principal = receipt if receipt in grupo else grupo[0]
+    principal.arquivo = _to_rel(pdf_res)
+    principal.origem_pdf = _to_rel(pdf_res)
+    principal.paginas_usadas = []
+    principal.pagina = None
+    principal.parte = None
+    principal.arquivo_paginas = {}
+    principal.fonte_extracao = ""
+    principal.valor = None
+    principal.data = None
+    principal.hora = ""
+    principal.hash_conteudo = ""
+    principal.status = ReceiptStatus.PENDENTE
+    principal.observacoes = ""
+    principal.atualizado_em = datetime.now().isoformat(timespec="seconds")
+
+    for outro in grupo:
+        if outro.id == principal.id:
+            continue
+        outro.status = ReceiptStatus.EXCLUIDA
+        outro.atualizado_em = datetime.now().isoformat(timespec="seconds")
+    return principal
 
 
 def _dedupe_receipts_by_arquivo(trip: Trip) -> int:
@@ -334,7 +527,7 @@ def _dedupe_receipts_by_arquivo(trip: Trip) -> int:
 
 
 def sync_receipts_from_folder(trip: Trip, config: dict | None = None) -> tuple[list[Receipt], list[str]]:
-    """Processa PDFs (separando notas) e adiciona novas imagens da pasta."""
+    """Registra PDFs (uma nota por arquivo) e adiciona novas imagens da pasta."""
     cfg = config or load_config()
 
     _dedupe_receipts_by_arquivo(trip)

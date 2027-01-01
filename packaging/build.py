@@ -11,8 +11,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGING = Path(__file__).resolve().parent
 DIST_NAME = "RelatorioDespesaViagem"
+
+
+def _versao() -> str:
+    texto = (ROOT / "app" / "__init__.py").read_text(encoding="utf-8")
+    for linha in texto.splitlines():
+        if linha.startswith("__version__"):
+            return linha.split("=", 1)[1].strip().strip("\"'")
+    return "0.0.0"
+
+
+VERSAO = _versao()
 DIST_DIR = ROOT / "dist" / DIST_NAME
-ZIP_PATH = ROOT / "dist" / f"{DIST_NAME}-Windows"
+ZIP_PATH = ROOT / "dist" / f"{DIST_NAME}-v{VERSAO}-Windows"
 
 
 def _python() -> Path:

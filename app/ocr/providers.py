@@ -67,6 +67,8 @@ REGRAS PARA DATA E HORA:
 CATEGORIA: escolha a mais adequada ao tipo de despesa (combustível, pedágio, estacionamento, alimentação, locação, etc.).
 
 confianca: 0.0 a 1.0 conforme a legibilidade da imagem.
+
+VÁRIAS PÁGINAS: se a imagem mostrar páginas empilhadas, elas são o MESMO comprovante. Use o total geral da nota, não some páginas.
 """
 
 

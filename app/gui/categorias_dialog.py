@@ -37,6 +37,9 @@ class CategoriasDialog(ctk.CTkToplevel):
         self.minsize(520, 460)
         self.transient(master)
         self.grab_set()
+        from app.gui.janela import agendar_encaixe_dialogo
+
+        agendar_encaixe_dialogo(self)
         self.on_changed = on_changed
         self.var_regiao = ctk.StringVar(value="diversas")
         self._build()

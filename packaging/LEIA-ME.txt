@@ -1,4 +1,5 @@
 Gerador de Relatórios de Despesa de Viagem
+Versão 1.0.1
 ==========================================
 
 Como usar

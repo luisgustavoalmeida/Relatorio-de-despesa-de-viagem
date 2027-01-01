@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import re
 import shutil
+import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
 from app.atomic_io import atomic_write_json
+from app.models.diaria import parse_data_usuario
 from app.models.receipt import Receipt
 from app.models.trip import Trip
 from app.reports.excel_export import export_excel
@@ -92,14 +94,117 @@ def trip_para_escopo(trip: Trip, receipts: list[Receipt], escopo: EscopoRelatori
             "use o relatório completo para o cálculo de reembolso com adiantamento."
         )
     observacoes = ((trip.observacoes or "").rstrip() + obs_extra).strip()
+    # O período da planilha vem do cabeçalho. O recorte mensal ou por datas
+    # só limita quais diárias entram neste pacote.
+    limite_ini = parse_data_usuario(di or trip.inicio_contratual)
+    limite_fim = parse_data_usuario(df or trip.termino_contratual)
+    diarias = []
+    for dia in trip.diarias:
+        data = parse_data_usuario(dia.data)
+        if data is None:
+            continue
+        if limite_ini and data < limite_ini:
+            continue
+        if limite_fim and data > limite_fim:
+            continue
+        diarias.append(dia)
     return replace(
         trip,
         receipts=list(receipts),
-        inicio_contratual=di or trip.inicio_contratual,
-        termino_contratual=df or trip.termino_contratual,
+        diarias=diarias,
+        inicio_contratual=trip.inicio_contratual,
+        termino_contratual=trip.termino_contratual,
         adiantamento=adiant,
         observacoes=observacoes,
     )
+
+
+def _renomear(origem: Path, destino: Path, tentativas: int = 4) -> None:
+    """Renomeia com novas tentativas curtas quando o Windows ainda segura a pasta."""
+    ultimo: OSError | None = None
+    for i in range(tentativas):
+        try:
+            origem.rename(destino)
+            return
+        except OSError as exc:
+            ultimo = exc
+            time.sleep(0.12 * (i + 1))
+    assert ultimo is not None
+    raise ultimo
+
+
+def _pasta_livre(pasta_saida: Path, slug: str) -> Path:
+    indice = 2
+    while True:
+        candidato = pasta_saida / f"{slug}_{indice}"
+        if not candidato.exists():
+            return candidato
+        indice += 1
+
+
+def _trocar_conteudo(origem: Path, destino: Path) -> None:
+    """Atualiza a pasta já existente quando o Windows não deixa renomeá-la.
+
+    O Explorador aberto na pasta impede o rename, mas ainda permite gravar os arquivos.
+    """
+    for src in origem.rglob("*"):
+        relativo = src.relative_to(origem)
+        alvo = destino / relativo
+        if src.is_dir():
+            alvo.mkdir(parents=True, exist_ok=True)
+            continue
+        alvo.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, alvo)
+    esperados = {item.relative_to(origem).as_posix() for item in origem.rglob("*")}
+    atuais = sorted(destino.rglob("*"), key=lambda p: len(p.parts), reverse=True)
+    for item in atuais:
+        relativo = item.relative_to(destino).as_posix()
+        if relativo in esperados:
+            continue
+        if item.is_dir():
+            item.rmdir()
+        else:
+            item.unlink()
+
+
+def _publicar_pasta(tmp: Path, base: Path, pasta_saida: Path, slug: str) -> tuple[Path, str | None]:
+    """Publica o pacote novo. Se a pasta anterior estiver em uso, grava ao lado."""
+    if not base.exists():
+        _renomear(tmp, base)
+        return base, None
+
+    backup = pasta_saida / f".bak_{slug}"
+    try:
+        if backup.exists():
+            shutil.rmtree(backup)
+        _renomear(base, backup)
+        try:
+            _renomear(tmp, base)
+        except OSError:
+            if backup.exists() and not base.exists():
+                backup.rename(base)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
+        return base, None
+    except OSError:
+        if backup.exists() and not base.exists():
+            try:
+                backup.rename(base)
+            except OSError:
+                pass
+
+    try:
+        _trocar_conteudo(tmp, base)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return base, None
+    except OSError:
+        destino = _pasta_livre(pasta_saida, slug)
+        _renomear(tmp, destino)
+        aviso = (
+            f"A pasta {base.name} estava em uso por outro programa. "
+            f"O relatório novo foi gravado em {destino.name}."
+        )
+        return destino, aviso
 
 
 def exportar_pacote(
@@ -107,8 +212,10 @@ def exportar_pacote(
     pasta_saida: Path,
     escopo: EscopoRelatorio,
     config: dict | None = None,
-) -> Path:
+) -> tuple[Path, str | None]:
     """Gera o pacote enviável e grava manifesto em meta/.
+
+    Devolve a pasta publicada e um aviso quando o relatório precisou ir para outra pasta.
 
     Enviável (output):
       output/RDV_2026-04-04_a_2026-04-10/
@@ -128,20 +235,11 @@ def exportar_pacote(
     pasta_saida.mkdir(parents=True, exist_ok=True)
     base = pasta_saida / slug
     tmp = pasta_saida / f".tmp_{slug}"
-    backup: Path | None = None
-
     if tmp.exists():
         shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True, exist_ok=True)
 
     trip_exp = trip_para_escopo(trip, selecionados, escopo)
-    periodo = periodo_das_notas(selecionados)
-    if periodo:
-        trip_exp = replace(
-            trip_exp,
-            inicio_contratual=periodo[0],
-            termino_contratual=periodo[1],
-        )
     nome_base = nome_base_rdv(trip, escopo, selecionados)
 
     try:
@@ -152,22 +250,8 @@ def exportar_pacote(
             escopo_rotulo=escopo.rotulo(),
         )
         comps = export_receipt_pdfs(trip_exp, tmp / "comprovantes", config)
-
-        if base.exists():
-            backup = pasta_saida / f".bak_{slug}"
-            if backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-            base.rename(backup)
-        tmp.rename(base)
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
-            backup = None
+        publicado, aviso = _publicar_pasta(tmp, base, pasta_saida, slug)
     except Exception:
-        if backup is not None and backup.exists() and not base.exists():
-            try:
-                backup.rename(base)
-            except OSError:
-                pass
         shutil.rmtree(tmp, ignore_errors=True)
         raise
 
@@ -181,7 +265,7 @@ def exportar_pacote(
         "qtd_notas": len(selecionados),
         "total": trip_exp.total_geral(),
         "adiantamento_incluido": trip_exp.adiantamento is not None,
-        "pasta_envio": str(base.name),
+        "pasta_envio": str(publicado.name),
         "arquivos": {
             "excel": excel_path.name,
             "pdf": pdf_path.name,
@@ -202,4 +286,4 @@ def exportar_pacote(
     meta_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(meta_dir / f"{slug}.json", manifesto)
 
-    return base
+    return publicado, aviso

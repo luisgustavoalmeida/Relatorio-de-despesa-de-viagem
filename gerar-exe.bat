@@ -26,7 +26,7 @@ echo.
 echo ========================================
 echo  Concluido.
 echo  Pasta: dist\RelatorioDespesaViagem\
-echo  ZIP:   dist\RelatorioDespesaViagem-Windows.zip
+echo  ZIP:   dist\RelatorioDespesaViagem-v1.0.1-Windows.zip
 echo ========================================
 echo.
 pause

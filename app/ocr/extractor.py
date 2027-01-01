@@ -67,14 +67,11 @@ def _image_to_jpeg_bytes(path: Path, max_side: int = 2200) -> bytes:
 
 
 def _pdf_first_page_to_image(path: Path, max_side: int = 2000) -> Image.Image:
-    import pypdfium2 as pdfium
+    from app.ocr.pdfium_doc import documento_pdf
 
-    pdf = pdfium.PdfDocument(str(path))
-    try:
+    with documento_pdf(path) as pdf:
         page = pdf[0]
         pil = page.render(scale=2).to_pil()
-    finally:
-        pdf.close()
     w, h = pil.size
     scale = min(1.0, max_side / max(w, h))
     if scale < 1.0:
@@ -101,6 +98,20 @@ def load_image_for_ocr(path: Path) -> Image.Image:
     if path.suffix.lower() == ".pdf":
         return _pdf_first_page_to_image(path)
     return _open_image(path)
+
+
+def imagens_para_extracao(path: Path, receipt=None) -> list[Image.Image]:
+    """Páginas da nota já rotacionadas. Sem receipt, cai no comportamento de um arquivo."""
+    if receipt is not None:
+        from app.ocr.paginas_nota import imagens_da_nota
+
+        try:
+            imgs = imagens_da_nota(receipt, scale=2.0, aplicar_rotacao=True, max_side=2000)
+            if imgs:
+                return imgs
+        except Exception:
+            pass
+    return [load_image_for_ocr(path)]
 
 
 def _normalize_result(raw: dict[str, Any], categorias: list[str], fonte: str) -> dict[str, Any]:
@@ -389,8 +400,7 @@ def _find_emission_via_image_bands(img: Image.Image) -> dict[str, str]:
         try:
             crop = img.crop(box)
             prepared = _binarize_for_ocr(crop, scale=2.8)
-            with _RAPIDOCR_LOCK:
-                result, _ = engine(np.array(prepared))
+            result = _ocr_rapidocr(engine, np.array(prepared))
             if not result:
                 continue
             text = "\n".join(str(item[1]) for item in result)
@@ -876,46 +886,90 @@ def parse_receipt_text(text: str, categorias: list[str], fonte: str, ocr_conf: f
 # ---------- RapidOCR (gratuito, local, sem instalar Tesseract) ----------
 
 
+def _resultado_rapidocr_para_lista(saida: Any) -> list:
+    """Converte a saída do RapidOCR 3 (objeto) ou 1.x (lista) para [box, texto, score]."""
+    if saida is None:
+        return []
+    if isinstance(saida, tuple) and len(saida) == 2 and not hasattr(saida, "txts"):
+        saida = saida[0]
+    if hasattr(saida, "txts"):
+        txts = getattr(saida, "txts", None) or ()
+        boxes = getattr(saida, "boxes", None)
+        scores = getattr(saida, "scores", None)
+        itens: list = []
+        for i, texto in enumerate(txts):
+            box = boxes[i] if boxes is not None else None
+            score = 0.0
+            if scores is not None:
+                try:
+                    score = float(scores[i])
+                except (TypeError, ValueError, IndexError):
+                    score = 0.0
+            itens.append([box, texto, score])
+        return itens
+    return list(saida)
+
+
+def _ocr_rapidocr(engine: Any, imagem: Any) -> list:
+    with _RAPIDOCR_LOCK:
+        saida = engine(imagem)
+    return _resultado_rapidocr_para_lista(saida)
+
+
 def _get_rapidocr():
     global _RAPIDOCR_ENGINE
     if _RAPIDOCR_ENGINE is None:
         with _RAPIDOCR_LOCK:
             if _RAPIDOCR_ENGINE is None:
-                from rapidocr_onnxruntime import RapidOCR
+                from rapidocr import RapidOCR
 
                 _RAPIDOCR_ENGINE = RapidOCR()
     return _RAPIDOCR_ENGINE
 
 
-def extract_with_rapidocr(path: Path, categorias: list[str]) -> dict[str, Any]:
+def extract_with_rapidocr(
+    path: Path,
+    categorias: list[str],
+    imagens: list[Image.Image] | None = None,
+) -> dict[str, Any]:
     engine = _get_rapidocr()
-    raw_img = load_image_for_ocr(path)
-    img = _preprocess_for_ocr(raw_img)
-    arr = np.array(img)
-    with _RAPIDOCR_LOCK:
-        result, _ = engine(arr)
-    if not result:
-        # Ainda tenta data/hora/chave em faixas na imagem original
-        empty = empty_result("rapidocr")
-        faixa = _find_emission_via_image_bands(raw_img)
-        if faixa:
-            empty.update(faixa)
-            empty["confianca"] = 0.55
-            empty["fonte_extracao"] = "rapidocr+faixa-data"
-        return empty
-
+    paginas = imagens if imagens else [load_image_for_ocr(path)]
     texts: list[str] = []
     scores: list[float] = []
-    for item in result:
-        # item: [box, text, score]
-        if len(item) >= 3:
-            texts.append(str(item[1]))
-            try:
-                scores.append(float(item[2]))
-            except (TypeError, ValueError):
-                pass
-        elif len(item) == 2:
-            texts.append(str(item[1]))
+    ocr_por_pagina: list = []
+    algum_resultado = False
+
+    for raw_img in paginas:
+        img = _preprocess_for_ocr(raw_img)
+        arr = np.array(img)
+        result = _ocr_rapidocr(engine, arr)
+        if not result:
+            continue
+        algum_resultado = True
+        ocr_por_pagina.append(result)
+        for item in result:
+            # item: [box, text, score]
+            if len(item) >= 3:
+                texts.append(str(item[1]))
+                try:
+                    scores.append(float(item[2]))
+                except (TypeError, ValueError):
+                    pass
+            elif len(item) == 2:
+                texts.append(str(item[1]))
+
+    if not algum_resultado:
+        # Ainda tenta data/hora/chave em faixas na imagem original
+        empty = empty_result("rapidocr")
+        for raw_img in paginas:
+            faixa = _find_emission_via_image_bands(raw_img)
+            if faixa:
+                empty.update({k: v for k, v in faixa.items() if v})
+                empty["confianca"] = 0.55
+                empty["fonte_extracao"] = "rapidocr+faixa-data"
+                if empty.get("data") and empty.get("hora"):
+                    break
+        return empty
 
     text = "\n".join(texts)
     avg_score = sum(scores) / len(scores) if scores else None
@@ -923,7 +977,11 @@ def extract_with_rapidocr(path: Path, categorias: list[str]) -> dict[str, Any]:
 
     # NFC-e: rótulo e valor em caixas separadas na mesma linha visual
     if parsed.get("valor") is None:
-        spatial = _find_total_from_ocr_boxes(result)
+        spatial = None
+        for result in ocr_por_pagina:
+            spatial = _find_total_from_ocr_boxes(result)
+            if spatial is not None:
+                break
         if spatial is not None:
             parsed["valor"] = spatial
             parsed["confianca"] = min(0.92, float(parsed.get("confianca") or 0.5) + 0.2)
@@ -931,33 +989,47 @@ def extract_with_rapidocr(path: Path, categorias: list[str]) -> dict[str, Any]:
 
     # Linha de emissão (data/hora) costuma falhar no OCR da página inteira
     if not parsed.get("data") or not parsed.get("hora"):
-        faixa = _find_emission_via_image_bands(raw_img)
         extras: list[str] = []
-        if not parsed.get("data") and faixa.get("data"):
-            parsed["data"] = faixa["data"]
-            extras.append("data")
-        if not parsed.get("hora") and faixa.get("hora"):
-            parsed["hora"] = faixa["hora"]
-            extras.append("hora")
+        for raw_img in paginas:
+            faixa = _find_emission_via_image_bands(raw_img)
+            if not parsed.get("data") and faixa.get("data"):
+                parsed["data"] = faixa["data"]
+                extras.append("data")
+            if not parsed.get("hora") and faixa.get("hora"):
+                parsed["hora"] = faixa["hora"]
+                extras.append("hora")
+            if parsed.get("data") and parsed.get("hora"):
+                break
         if extras:
             parsed["confianca"] = min(0.92, float(parsed.get("confianca") or 0.5) + 0.15)
             fonte = parsed.get("fonte_extracao") or "rapidocr"
             parsed["fonte_extracao"] = f"{fonte}+faixa({','.join(extras)})"
+    if len(paginas) > 1:
+        fonte = parsed.get("fonte_extracao") or "rapidocr"
+        if "multipag" not in fonte:
+            parsed["fonte_extracao"] = f"{fonte}+multipag"
     return parsed
 
 
 # ---------- Tesseract (opcional) ----------
 
 
-def extract_with_tesseract(path: Path, categorias: list[str]) -> dict[str, Any]:
+def extract_with_tesseract(
+    path: Path,
+    categorias: list[str],
+    imagens: list[Image.Image] | None = None,
+) -> dict[str, Any]:
     import pytesseract
 
-    img = _preprocess_for_ocr(load_image_for_ocr(path))
-    try:
-        text = pytesseract.image_to_string(img, lang="por+eng")
-    except Exception:
-        text = pytesseract.image_to_string(img)
-    return parse_receipt_text(text, categorias, "tesseract")
+    paginas = imagens if imagens else [load_image_for_ocr(path)]
+    textos: list[str] = []
+    for raw in paginas:
+        img = _preprocess_for_ocr(raw)
+        try:
+            textos.append(pytesseract.image_to_string(img, lang="por+eng"))
+        except Exception:
+            textos.append(pytesseract.image_to_string(img))
+    return parse_receipt_text("\n".join(textos), categorias, "tesseract")
 
 
 # ---------- Visão (provedores extensíveis) ----------
@@ -977,23 +1049,27 @@ def empty_result(fonte: str = "manual") -> dict[str, Any]:
     }
 
 
-def extract_local(path: Path, categorias: list[str]) -> dict[str, Any]:
+def extract_local(
+    path: Path,
+    categorias: list[str],
+    imagens: list[Image.Image] | None = None,
+) -> dict[str, Any]:
     """OCR 100% local e gratuito. RapidOCR primeiro; Tesseract se disponível."""
     errors: list[str] = []
     try:
-        result = extract_with_rapidocr(path, categorias)
+        result = extract_with_rapidocr(path, categorias, imagens=imagens)
         if result.get("valor") is not None or result.get("data") or (result.get("estabelecimento") or "").strip():
             return result
     except Exception as e:
         errors.append(f"rapidocr: {e}")
 
     try:
-        return extract_with_tesseract(path, categorias)
+        return extract_with_tesseract(path, categorias, imagens=imagens)
     except Exception as e:
         errors.append(f"tesseract: {e}")
 
     try:
-        return extract_with_rapidocr(path, categorias)
+        return extract_with_rapidocr(path, categorias, imagens=imagens)
     except Exception:
         r = empty_result("falha")
         r["estabelecimento"] = path.stem
@@ -1113,10 +1189,15 @@ def enriquecer_estabelecimento_via_cnpj(
     return result
 
 
-def extract_receipt(path: Path | str, config: dict | None = None) -> dict[str, Any]:
+def extract_receipt(
+    path: Path | str,
+    config: dict | None = None,
+    receipt=None,
+) -> dict[str, Any]:
     """Extrai dados de uma notinha conforme o motor escolhido pelo usuário.
 
     Com IA: visão + OCR local; em seguida enriquece estabelecimento via CNPJ (APIs).
+    PDF com várias páginas é lido por inteiro (um comprovante só).
     """
     from app.categorias_usuario import categorias_completas
     from app.settings import apply_settings_to_config
@@ -1132,6 +1213,7 @@ def extract_receipt(path: Path | str, config: dict | None = None) -> dict[str, A
     # Preferência do usuário (JSON via apply_settings_to_config); .env só como fallback
     motor = (ocr_cfg.get("motor") or os.getenv("OCR_MOTOR") or "local").lower()
     cnpj_lookup_on = bool(cfg.get("cnpj_lookup", ocr_cfg.get("cnpj_lookup", True)))
+    imagens = imagens_para_extracao(path, receipt)
 
     def _final(result: dict[str, Any], texto_hint: str | None = None) -> dict[str, Any]:
         return enriquecer_estabelecimento_via_cnpj(
@@ -1141,12 +1223,25 @@ def extract_receipt(path: Path | str, config: dict | None = None) -> dict[str, A
         )
 
     if motor == "local":
-        local = extract_local(path, categorias)
+        local = extract_local(path, categorias, imagens=imagens)
         return _final(local)
 
     jpeg: bytes | None = None
     try:
-        jpeg = file_to_jpeg_bytes(path)
+        if receipt is not None:
+            from app.ocr.paginas_nota import jpeg_bytes_da_nota
+
+            jpeg = jpeg_bytes_da_nota(receipt)
+        elif len(imagens) > 1:
+            from app.ocr.paginas_nota import empilhar_imagens
+            import io
+
+            empilhada = empilhar_imagens(imagens)
+            buf = io.BytesIO()
+            empilhada.save(buf, format="JPEG", quality=88)
+            jpeg = buf.getvalue()
+        else:
+            jpeg = file_to_jpeg_bytes(path)
     except Exception:
         jpeg = None
 
@@ -1170,7 +1265,7 @@ def extract_receipt(path: Path | str, config: dict | None = None) -> dict[str, A
 
     local_result: dict[str, Any] | None = None
     try:
-        local_result = extract_local(path, categorias)
+        local_result = extract_local(path, categorias, imagens=imagens)
     except Exception:
         local_result = None
 

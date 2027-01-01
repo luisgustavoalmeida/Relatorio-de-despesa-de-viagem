@@ -35,7 +35,7 @@ hiddenimports += [
     "pypdfium2",
     "cv2",
     "onnxruntime",
-    "rapidocr_onnxruntime",
+    "rapidocr",
     "pillow_heif",
     "certifi",
     "requests",
@@ -43,7 +43,7 @@ hiddenimports += [
 
 for pkg in (
     "customtkinter",
-    "rapidocr_onnxruntime",
+    "rapidocr",
     "onnxruntime",
     "pypdfium2",
     "certifi",
@@ -64,7 +64,10 @@ for pkg in (
     "google.auth",
     "google.protobuf",
     "httpx",
+    "httpx2",
     "pydantic",
+    "openai",
+    "anthropic",
 ):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
@@ -78,6 +81,9 @@ hiddenimports += [
     "google.genai",
     "google.genai.client",
     "google.genai.types",
+    "openai",
+    "anthropic",
+    "httpx2",
 ]
 
 # Remove duplicatas preservando ordem

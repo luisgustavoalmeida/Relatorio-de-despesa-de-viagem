@@ -69,6 +69,15 @@ def export_pdf_report(
         story.append(Paragraph(f"<b>Centro de custo:</b> {trip.centro_custo}", normal))
     if trip.adiantamento is not None:
         story.append(Paragraph(f"<b>Adiantamento:</b> {format_brl(trip.adiantamento)}", normal))
+    qtd_diarias = trip.quantidade_diarias()
+    if qtd_diarias:
+        story.append(
+            Paragraph(
+                f"<b>Diárias de alimentação:</b> {qtd_diarias} "
+                f"{'diária' if qtd_diarias == 1 else 'diárias'} · {format_brl(trip.total_diarias())}",
+                normal,
+            )
+        )
     story.append(Paragraph(f"<b>Total das despesas:</b> {format_brl(trip.total_geral())}", normal))
     story.append(
         Paragraph(
@@ -94,6 +103,13 @@ def export_pdf_report(
     resumo_data = [["Categoria", "Total"]]
     for cat, total in totais.items():
         resumo_data.append([cat, format_brl(total)])
+    if trip.quantidade_diarias():
+        resumo_data.append(
+            [
+                f"Diária de alimentação ({trip.quantidade_diarias()})",
+                format_brl(trip.total_diarias()),
+            ]
+        )
     resumo_data.append(["TOTAL GERAL", format_brl(trip.total_geral())])
     resumo_data.append(
         [
@@ -134,7 +150,9 @@ def export_pdf_report(
             [
                 r.data or "—",
                 r.categoria,
-                (r.estabelecimento or Path(r.arquivo).name)[:40],
+                (
+                    (r.nome_exibicao() + (" (sem nota)" if r.consumo_sem_nota() else ""))[:40]
+                ),
                 format_brl(r.valor),
             ]
         )

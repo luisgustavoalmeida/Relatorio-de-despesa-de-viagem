@@ -38,9 +38,11 @@ extensoes_imagem:
 extensoes_pdf:
   - .pdf
 
-# PDF: separar páginas e detectar várias notas na mesma página
+# PDF: por padrão cada arquivo é UMA nota, mesmo com várias páginas.
+# A divisão (várias notas, páginas específicas) é feita pelo usuário na interface.
 pdf:
-  detectar_multiplas_na_pagina: true
+  separar_automaticamente: false
+  detectar_multiplas_na_pagina: false
   escala_render: 2.0
 
 # motor padrão em config; preferência do usuário fica em data/user_settings.json e .env

@@ -77,7 +77,14 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
     data.setdefault("extensoes_imagem", [".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"])
     data.setdefault("extensoes_pdf", [".pdf"])
     data.setdefault("ocr", {"motor": "local"})
-    data.setdefault("pdf", {"detectar_multiplas_na_pagina": True, "escala_render": 2.0})
+    data.setdefault(
+        "pdf",
+        {
+            "separar_automaticamente": False,
+            "detectar_multiplas_na_pagina": False,
+            "escala_render": 2.0,
+        },
+    )
     data.setdefault("visao", {"provedor": "auto", "modelo_openai": "gpt-4o-mini", "modelo_gemini": "automatico"})
     return data
 

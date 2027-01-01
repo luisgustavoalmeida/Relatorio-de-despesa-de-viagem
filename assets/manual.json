@@ -5,23 +5,28 @@
     {
       "titulo": "1. Início rápido",
       "paragrafos": [
-        "Com a aplicação compilada, execute RelatorioDespesaViagem.exe (ou python -m app em desenvolvimento). Envie sempre a pasta inteira, nunca só o .exe.",
-        "Crie um projeto em Arquivo → Novo projeto (contratante + natureza do serviço) ou no botão Novo… da barra superior.",
-        "Na aba Dados do projeto, preencha o cabeçalho da viagem.",
-        "Use Arquivo → Abrir pasta de notas e coloque fotos e PDFs dos comprovantes.",
-        "Na aba Notas e relatório: atualize a lista, extraia os dados, confira cada nota e gere o relatório."
+        "Com a aplicação compilada, execute RelatorioDespesaViagem.exe (ou python -m app / executar.bat em desenvolvimento). Envie sempre a pasta inteira, nunca só o .exe.",
+        "Crie um projeto em Arquivo → Novo projeto (contratante + natureza do serviço) ou no botão Novo projeto da barra superior.",
+        "Na aba Dados do projeto, preencha o cabeçalho da viagem e salve.",
+        "Use Arquivo → Abrir pasta de notas, ou o botão «1. Abrir pasta», e coloque fotos e PDFs dos comprovantes.",
+        "Na aba Notas e relatório: atualize a lista, leia os dados, confira cada nota e gere o relatório.",
+        "Na aba Diárias de alimentação: informe o período, cadastre os valores e marque no calendário os dias de cada valor. Clique no quadrado da cor para alterar a legenda. Cada valor novo recebe uma cor diferente.",
+        "A aba Prévia visual mostra o resumo financeiro antes de gerar o pacote."
       ]
     },
     {
       "titulo": "2. Interface principal",
       "lista": [
+        "A janela usa a área útil do monitor e a escala da tela. Na primeira abertura ela inicia maximizada; depois reabre no tamanho e na posição em que foi fechada.",
         "Barra de menus: Arquivo, Notas, Relatório, Exibir e Ajuda (listas suspensas arredondadas).",
-        "Barra superior: combobox Projeto (contratante + natureza) para trocar de viagem.",
+        "Barra superior: combobox Projeto (contratante + natureza) para trocar de viagem, total da viagem e botão Novo projeto.",
         "Aba Dados do projeto: cabeçalho da viagem, observações e assinatura do funcionário.",
-        "Aba Notas e relatório: lista de comprovantes à esquerda, prévia da imagem no centro e conferência à direita.",
-        "Aba Prévia visual: resumo financeiro e composição dos gastos por categoria.",
+        "Aba Notas e relatório: lista de comprovantes à esquerda, prévia da imagem no centro e conferência à direita. Arraste os divisores para ajustar a largura; a proporção fica guardada. O botão direito na lista abre as ações da nota, inclusive apagar, recortar, páginas do PDF e restaurar.",
+        "Aba Diárias de alimentação: período, valores com cor e calendário para marcar os dias. A cor da legenda pode ser alterada e não se repete entre os valores. A nota de refeição não reduz a diária.",
+        "Aba Prévia visual: resumo financeiro, diárias, pendências e composição dos gastos por categoria.",
+        "Faixa inferior: mensagem de status e barra de progresso durante a leitura das notas ou a geração do relatório.",
         "Exibir → Alternar tema claro/escuro: troca a aparência da interface (CustomTkinter).",
-        "Preferências locais em data/user_settings.json (tema, motor de OCR/IA, chaves de API).",
+        "Preferências locais em data/user_settings.json (tema, motor de OCR/IA, tamanho da janela e layout da aba Notas).",
         "Paleta de cores editável em assets/tema_aplicacao.json (sem recompilar).",
         "Ao fechar a janela, o projeto em edição é salvo automaticamente."
       ]
@@ -32,7 +37,7 @@
         "Cada projeto corresponde a uma pasta em projetos/. A chave única é contratante + natureza do serviço; o nome da pasta é derivado desses valores."
       ],
       "lista": [
-        "Arquivo → Novo projeto: cria a pasta (projeto.json, notas/, output/) e abre o projeto.",
+        "Arquivo → Novo projeto: abre o diálogo Novo cliente, cria a pasta (projeto.json, notas/, output/) e abre o projeto.",
         "Arquivo → Editar chave do projeto (contratante + natureza): altera a chave, renomeia a pasta e atualiza o combobox. Impede chaves duplicadas.",
         "Troque de projeto no combobox superior; o projeto atual é salvo antes da troca.",
         "Arquivo → Abrir pasta do projeto: abre a pasta da viagem no Explorador.",
@@ -43,10 +48,10 @@
     {
       "titulo": "4. Gravação e modelo de cabeçalho",
       "lista": [
-        "Arquivo → Salvar agora: grava imediatamente o projeto.json.",
+        "Arquivo → Salvar agora, ou o botão Salvar dados da aba Dados do projeto: grava imediatamente o projeto.json.",
         "Arquivo → Salvar modelo de cabeçalho: grava os campos atuais em assets/modelo_cabecalho.json.",
-        "Arquivo → Carregar modelo de cabeçalho: copia o modelo para o projeto aberto (com confirmação).",
-        "Arquivo → Assinatura do funcionário…: associa uma imagem de assinatura (reutilizada pelo nome do funcionário em assets/assinaturas)."
+        "Arquivo → Carregar modelo de cabeçalho: copia o modelo para o projeto aberto (com confirmação). Contratante e natureza do serviço não são sobrescritos.",
+        "Arquivo → Assinatura do funcionário…: associa uma imagem de assinatura (reutilizada pelo nome do funcionário em assets/assinaturas). Também dá para usar Adicionar assinatura…, Remover assinatura e Abrir pasta de assinaturas na aba Dados do projeto."
       ]
     },
     {
@@ -66,13 +71,17 @@
     {
       "titulo": "6. Notas e comprovantes",
       "lista": [
-        "Notas → Atualizar lista de notas: inclui arquivos novos da pasta notas/ sem alterar as já conferidas.",
-        "Notas → Extrair notas pendentes: lê valor, data, hora, estabelecimento, CNPJ e categoria (OCR local ou IA).",
-        "Notas → Reextrair nota selecionada: volta a ler só a nota em edição.",
-        "Notas → Ver conversa com a IA…: mostra o prompt e a resposta usados na extração (quando o motor for de visão).",
-        "PDFs com várias páginas (ou várias notas na mesma página) são separados automaticamente em notas/_separados/.",
-        "Formatos aceites: JPG, PNG, WEBP, HEIC/HEIF e PDF.",
-        "Filtros da lista: todas as notas, ativas ou excluídas; agrupamento por todos, categoria ou data; período (todos os meses, sem data ou um mês específico)."
+        "Notas → Atualizar lista de notas, ou o botão «2. Atualizar lista»: inclui arquivos novos da pasta notas/ sem alterar as já conferidas.",
+        "Botões da lista: «1. Abrir pasta», «2. Atualizar lista» e «3. Ler dados». A faixa de baixo mostra o que o programa está fazendo.",
+        "Notas → Ler dados das notas: lê valor, data, hora, estabelecimento, CNPJ e categoria (OCR local ou IA). Se houver arquivos novos desde a última atualização, lê só esses. Se todas já tiverem sido lidas, pergunta se deve ler de novo.",
+        "Notas → Ler de novo a nota selecionada, ou o botão «Ler esta nota de novo»: volta a ler só a nota em edição.",
+        "Notas → Ver conversa com a IA…: mostra o pedido e a resposta usados na extração (quando o motor for de visão). No diálogo dá para copiar o JSON ou o texto inteiro.",
+        "Cada PDF entra como uma única nota, mesmo com várias páginas (recibo Uber, hotel, etc.).",
+        "Na prévia: ◀ ▶ ou setas do teclado para mudar de página; «Páginas da nota» / «Páginas desta nota…» para usar só algumas folhas ou remover uma página; «Separar notas» / «Dividir PDF em várias notas…» se o arquivo tiver várias notas; «Juntar PDF» / «Reunir notas deste PDF» para juntar notas do mesmo arquivo.",
+        "No diálogo de páginas: Usar todas, Usar só a selecionada, Remover selecionada ou Virar outra nota. No diálogo de divisão: Tudo numa nota ou Uma nota por página.",
+        "Formatos aceitos: JPG, PNG, WEBP, HEIC/HEIF, BMP, TIFF e PDF.",
+        "Filtros da lista: No relatório ou Excluídas; agrupamento por Todos, Categoria ou Data; período (todos os meses, sem data ou um mês específico). O filtro de mês também vale na Prévia visual.",
+        "Incluir consumo sem nota: use o botão da lista, o menu Notas ou o botão direito quando a nota foi perdida ou o estabelecimento não emite nota. Informe o motivo (Nota perdida, Estabelecimento não emite nota ou Outro motivo), valor, data, hora se souber, estabelecimento, categoria e observações. «Outro motivo» pede as observações. O consumo entra no relatório e, no pacote, gera uma declaração em PDF no lugar do comprovante."
       ]
     },
     {
@@ -83,80 +92,120 @@
         { "rotulo": "Sem valor", "texto": "Extraída, mas sem valor (laranja)." },
         { "rotulo": "Sem data", "texto": "Extraída, mas sem data (amarelo). Não entra em relatório mensal ou por intervalo." },
         { "rotulo": "Revisar", "texto": "Confiança abaixo do mínimo configurado." },
-        { "rotulo": "A verificar", "texto": "Dados extraídos; falta marcar como conferida (azul)." },
-        { "rotulo": "Verificada", "texto": "Conferida pelo utilizador (verde)." },
-        { "rotulo": "Duplicata", "texto": "Mesmo conteúdo fiscal (data + hora + valor + estabelecimento) que outra nota (roxo)." },
-        { "rotulo": "Excluída", "texto": "Removida do relatório; o ficheiro vai para notas/excluidas/." }
+        { "rotulo": "A verificar", "texto": "Dados extraídos; falta confirmar que a nota está certa (azul)." },
+        { "rotulo": "Verificada / OK", "texto": "Conferida pelo usuário (verde). A legenda compacta da lista mostra «OK»." },
+        { "rotulo": "Repetida", "texto": "Mesmo conteúdo fiscal (data + hora + valor + estabelecimento) que outra nota (roxo)." },
+        { "rotulo": "Excluída", "texto": "Removida do relatório; o arquivo vai para notas/excluidas/." }
       ],
       "paragrafos": [
-        "Selecione a nota, corrija os campos à direita e use Conferir / Aplicar correções. Delete move a nota para excluídas (pode restaurar na lista de excluídas)."
+        "Selecione a nota, corrija os campos à direita e use «Salvar correções desta nota». Depois use «Confirmar que esta nota está certa». Se precisar, «Desfazer confirmação» devolve a nota para conferência.",
+        "Para tirar a nota do relatório: botão «Tirar esta nota do relatório», botão direito, ou tecla Delete na aba Notas e relatório (não funciona enquanto um campo de texto estiver em edição).",
+        "Se excluiu por engano: use «Desfazer exclusão» no aviso amarelo, Ctrl+Z, o menu Notas → Desfazer última exclusão, ou abra Excluídas e clique em «Restaurar esta» / «Restaurar esta nota no relatório»."
       ]
     },
     {
       "titulo": "8. Prévia da imagem e recorte",
       "lista": [
-        "A imagem do comprovante aparece no centro da aba Notas e relatório.",
-        "Zoom: ajustar à janela, 100%, roda do rato; arrastar para deslocar quando ampliada.",
-        "Recortar: desenhe a área útil, aplique o recorte e volte a extrair se precisar. É possível desfazer o último recorte."
+        "A imagem do comprovante aparece no centro da aba Notas e relatório. PDF com várias páginas mostra a página atual e o total.",
+        "Zoom: botões –, +, Ajustar e 100%; roda do mouse; Shift + roda para deslocar na horizontal. Arraste com o botão do meio para mover a imagem quando estiver ampliada.",
+        "Girar à esquerda e Girar à direita giram a página que está à vista (útil quando o PDF foi digitalizado de lado). A extração usa essa orientação.",
+        "Recortar: desenhe a área útil, clique em Aplicar e volte a ler a nota se precisar. Em PDF o recorte vale para a página atual. É possível cancelar a seleção ou desfazer o recorte."
       ]
     },
     {
-      "titulo": "9. Duplicatas",
+      "titulo": "9. Notas repetidas",
       "paragrafos": [
-        "O sistema marca como duplicata notas com a mesma data, hora, valor e estabelecimento. Sem hora não marca (evita falso positivo no mesmo dia/local/valor).",
-        "A nota mais recente do grupo fica destacada; a outra permanece no relatório até você excluí-la. Ao gerar o relatório, o programa avisa se ainda houver duplicatas."
+        "O sistema marca como repetidas as notas com a mesma data, hora, valor e estabelecimento (ou CNPJ). Sem hora não marca, para evitar falso positivo no mesmo dia, local e valor.",
+        "Todas as cópias do grupo aparecem como «Repetida». Em cada linha há o botão «Excluir esta», para tirar só aquela nota. Também dá para filtrar «Mostrar só notas repetidas».",
+        "Ao selecionar uma nota repetida, o painel de conferência mostra as cópias, com «Ver» e «Excluir esta».",
+        "Se excluir a cópia errada, desfaça a exclusão ou restaure a nota na lista de excluídas.",
+        "Ao gerar o relatório, o programa avisa se ainda houver notas repetidas."
       ]
     },
     {
       "titulo": "10. Reconhecimento (OCR e IA)",
       "lista": [
         "Padrão: OCR local gratuito (RapidOCR) — funciona sem internet e sem chave de API.",
-        "Arquivo → Configurações…: escolha Google Gemini, OpenAI ou Claude e grave a chave (ficam em data/.env, fora do Git).",
+        "Se o Tesseract estiver instalado no Windows, ele entra como reserva quando o OCR local não basta.",
+        "Arquivo → Configurações…: escolha OCR local, Google Gemini, OpenAI GPT, Anthropic Claude ou Automático (IA se houver chave, senão local). Grave a chave e use Testar para validar. As chaves ficam em data/.env, fora do Git.",
+        "No Gemini dá para cadastrar várias chaves (+ Adicionar chave). Com duas ou mais chaves, a leitura em lote corre em paralelo. Também é possível escolher o modelo («Automático (mais estável)» ou a lista da API, com Atualizar lista).",
         "Chave gratuita do Gemini: https://aistudio.google.com/apikey — cole em Configurações, selecione o motor Google Gemini (IA) e salve.",
-        "A extração pode correr em paralelo conforme o motor escolhido.",
-        "Consulta de CNPJ (quando extraído) complementa o nome do estabelecimento."
+        "A lista mostra o motor em uso no rótulo «Leitura: …».",
+        "Consulta de CNPJ (quando extraído) complementa o nome do estabelecimento pelas APIs públicas BrasilAPI, Minha Receita e ReceitaWS. Precisa de internet nessa consulta."
       ]
     },
     {
-      "titulo": "11. Menu Relatório",
+      "titulo": "11. Diárias de alimentação",
       "lista": [
-        "Gerar relatório…: escolhe Completo, Por mês (um pacote por mês) ou Entre datas.",
-        "Cada pacote em projetos/<slug>/output/ contém Excel RDV, PDF resumo e PDFs dos comprovantes (por categoria).",
+        "Informe Início e Fim no formato DD/MM/AAAA e clique em «Usar este período». O período também sincroniza o início e o término contratuais do cabeçalho.",
+        "Em «Valores e legenda», use «Adicionar valor», dê um nome, o valor em reais e uma cor. A cor não se repete entre os valores; clique no quadrado para alterar.",
+        "Escolha um valor e clique nos dias do calendário. Clicar no mesmo valor desmarca o dia. Para corrigir, escolha o valor certo e clique de novo.",
+        "Navegue com «Mês anterior» e «Próximo mês». «Limpar todas as marcações» apaga os dias marcados.",
+        "O quadro «Conta para o RDV» mostra quantidade e soma. Esses valores entram no total da viagem, na prévia, no PDF resumo e na linha Diária do Excel.",
+        "A nota de refeição não reduz a diária.",
+        "Em relatório por mês ou entre datas, entram só as diárias daquele recorte."
+      ]
+    },
+    {
+      "titulo": "12. Menu Relatório",
+      "lista": [
+        "Gerar relatório… ou o botão «4. Gerar relatório»: o programa avisa se houver notas não conferidas, repetidas ou sem valor/data, e depois pede o tipo Completo, Por mês ou Entre datas.",
+        "Completo: todas as notas ativas, com adiantamento no cálculo de reembolso.",
+        "Por mês: um pacote por mês selecionado. Notas sem data não entram.",
+        "Entre datas: intervalo De / Até. Notas sem data não entram.",
+        "Cada pacote em projetos/<slug>/output/ contém Excel RDV, PDF resumo e PDFs dos comprovantes (por categoria). Consumo sem nota entra no total, aparece no PDF resumo como «(sem nota)» e gera uma declaração em PDF.",
+        "O Excel gerado mantém as abas frente e verso, recebe uma linha Diária abaixo de Refeições (quantidade e soma das diárias de alimentação) e ganha a aba Lançamentos, com as colunas Sem nota e Motivo. A diária de hotel do modelo não é alterada.",
+        "O período da viagem na planilha usa o início e o término contratuais do cabeçalho. O nome da pasta e dos arquivos usa as datas das notas daquele pacote.",
+        "Em relatório mensal ou por intervalo, o adiantamento não é rateado; o arquivo gerado registra essa observação. Use o relatório completo para o cálculo de reembolso com adiantamento.",
         "Notas sem data não entram em relatórios mensais ou por intervalo; o relatório completo inclui todas as ativas.",
+        "Se a pasta do relatório estiver aberta no Explorador ou no Excel, o programa atualiza os arquivos ou grava o pacote novo numa pasta ao lado.",
         "Abrir pasta de relatórios: abre output/ no Explorador.",
         "Mostrar pasta do template RDV: localiza a planilha modelo (assets/rdv/RDV-PADRÃO.xlsx).",
         "Editar mapeamento de células…: JSON com endereços das células do Excel (assets/rdv/mapeamento_celulas.json).",
-        "Gerenciar categorias extras…: cria categorias além das padrão, nas regiões Diversas ou Outros do RDV."
+        "Gerenciar categorias extras…: cria categorias além das padrão, nas regiões Diversas ou Outros do RDV. Também dá para abrir pelo «+» ao lado da categoria na conferência."
       ]
     },
     {
-      "titulo": "12. Menu Exibir",
+      "titulo": "13. Menu Exibir",
       "lista": [
         "Alternar tema claro/escuro: muda cores da interface; preferência gravada em data/user_settings.json."
       ]
     },
     {
-      "titulo": "13. Prévia visual",
+      "titulo": "14. Prévia visual",
       "lista": [
-        "Resumo financeiro da viagem (totais, adiantamento e saldo).",
+        "Resumo financeiro da viagem: total das despesas, adiantamento, valor a reembolsar e ticket médio.",
+        "As diárias de alimentação entram no total e na composição por categoria quando houver dias marcados.",
+        "Pendências: notas ainda não conferidas, repetidas ou incompletas.",
         "Composição por categoria em barras percentuais.",
-        "Ordenação por valor, data ou categoria."
+        "Lista de gastos com ordenação por valor, data ou categoria, e filtro por mês (sincronizado com a aba Notas).",
+        "No recorte de um mês, o adiantamento não é descontado daquele período; o texto da tela indica isso."
       ]
     },
     {
-      "titulo": "14. Pastas principais",
+      "titulo": "15. Atalhos",
       "lista": [
-        "projetos/ — uma pasta por viagem (projeto.json, notas/, notas/excluidas/, output/, meta/relatorios/).",
+        "Delete: tira a nota selecionada do relatório, na aba Notas e relatório.",
+        "Ctrl+Z: desfaz a última exclusão.",
+        "Setas ← →: página anterior ou próxima do PDF na prévia.",
+        "Escape: fecha o menu de contexto e o diálogo de consumo sem nota.",
+        "Enter: confirma o diálogo de novo projeto ou de edição da chave."
+      ]
+    },
+    {
+      "titulo": "16. Pastas principais",
+      "lista": [
+        "projetos/ — uma pasta por viagem (projeto.json, notas/, notas/excluidas/, notas/_trabalho/, output/, meta/relatorios/).",
         "assets/ — tema, modelo de cabeçalho, planilha RDV, mapeamento de células, assinaturas, manual.json e sobre.json.",
         "data/ — preferências, registry de projetos, cache CNPJ e chaves de API (oculta no .exe).",
         "config.yaml — categorias padrão, extensões e opções de OCR/PDF."
       ]
     },
     {
-      "titulo": "15. Ajuda e personalização",
+      "titulo": "17. Ajuda e personalização",
       "lista": [
         "Ajuda → Manual: este documento (editável em assets/manual.json).",
-        "Ajuda → Sobre: versão, autor, repositório, histórico e contactos (assets/sobre.json).",
+        "Ajuda → Sobre: versão, autor, repositório, histórico e contatos (assets/sobre.json).",
         "Alterações nos JSON de ajuda ou no tema aparecem ao reabrir a aplicação ou o diálogo correspondente, sem recompilar o .exe (desde que a pasta assets/ esteja junto ao executável)."
       ]
     }

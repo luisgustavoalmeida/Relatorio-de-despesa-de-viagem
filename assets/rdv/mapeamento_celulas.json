@@ -1,5 +1,5 @@
 {
-  "_comentario": "Mapeamento das células do modelo RDV. Edite apenas os endereços (ex.: C5 → D5) e as linhas das categorias. Não renomeie as chaves dos campos. O arquivo Excel modelo fica nesta mesma pasta (arquivo_modelo).",
+  "_comentario": "Mapeamento das células do modelo RDV. Edite apenas os endereços (ex.: C5 → D5) e as linhas das categorias. Não renomeie as chaves dos campos. O arquivo Excel modelo fica nesta mesma pasta (arquivo_modelo). Na geração, o programa insere uma linha Diária logo abaixo de Refeições e desloca as linhas seguintes só no arquivo gerado. Os números deste JSON continuam sendo os do modelo original.",
   "arquivo_modelo": "RDV-PADRÃO.xlsx",
   "aba_frente": "frente",
   "aba_verso": "verso",

@@ -167,6 +167,131 @@ class MenuSuspensoCtk:
             self._bind_id = None
 
 
+class MenuContextoCtk:
+    """Menu suspenso aberto no ponto do clique, no mesmo visual da barra."""
+
+    _aberto: MenuContextoCtk | None = None
+
+    def __init__(self, raiz: tk.Misc, itens: list[EntradaMenuBarra]) -> None:
+        self._raiz = raiz.winfo_toplevel()
+        self._itens = itens
+        self._popup: ctk.CTkToplevel | None = None
+        self._bind_ids: list[tuple[str, str]] = []
+
+    def abrir(self, x: int, y: int) -> None:
+        if MenuContextoCtk._aberto is not None:
+            MenuContextoCtk._aberto.fechar()
+        if MenuSuspensoCtk._aberto is not None:
+            MenuSuspensoCtk._aberto.fechar()
+
+        popup = ctk.CTkToplevel(self._raiz)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+
+        moldura = ctk.CTkFrame(
+            popup,
+            fg_color=COR_FUNDO_CARD,
+            border_color=COR_BORDA,
+            border_width=1,
+            corner_radius=RAIO_BORDA,
+        )
+        moldura.pack(fill="both", expand=True, padx=1, pady=1)
+
+        for entrada in self._itens:
+            if entrada.separador:
+                ctk.CTkFrame(moldura, height=1, fg_color=COR_BORDA).pack(
+                    fill="x", padx=10, pady=(4, 4)
+                )
+                continue
+            comando = entrada.acao
+
+            def _executar(cmd: Callable[[], Any] | None = comando) -> None:
+                self.fechar()
+                if cmd is not None:
+                    cmd()
+
+            ctk.CTkButton(
+                moldura,
+                text=entrada.rotulo,
+                anchor="w",
+                font=FONT_INTERFACE,
+                height=30,
+                command=_executar,
+                **opcoes_item_lista_suspensa(),
+            ).pack(fill="x", padx=6, pady=1)
+
+        self._popup = popup
+        popup.update_idletasks()
+        largura = max(280, moldura.winfo_reqwidth() + 8)
+        altura = moldura.winfo_reqheight() + 4
+        tela_w = popup.winfo_screenwidth()
+        tela_h = popup.winfo_screenheight()
+        if x + largura > tela_w - 8:
+            x = max(8, tela_w - largura - 8)
+        if y + altura > tela_h - 8:
+            y = max(8, tela_h - altura - 8)
+        popup.geometry(f"{largura}x{altura}+{x}+{y}")
+        popup.deiconify()
+        popup.bind("<Escape>", lambda _e: self.fechar())
+        try:
+            popup.focus_set()
+        except tk.TclError:
+            pass
+
+        MenuContextoCtk._aberto = self
+        self._raiz.after(80, self._ligar_fechar)
+
+    def fechar(self) -> None:
+        if self._popup is not None:
+            try:
+                self._popup.destroy()
+            except (tk.TclError, AttributeError):
+                pass
+            self._popup = None
+        if MenuContextoCtk._aberto is self:
+            MenuContextoCtk._aberto = None
+        for sequencia, bind_id in self._bind_ids:
+            try:
+                self._raiz.unbind(sequencia, bind_id)
+            except tk.TclError:
+                pass
+        self._bind_ids = []
+
+    def _ligar_fechar(self) -> None:
+        if self._popup is None:
+            return
+
+        def _fora(event: tk.Event) -> None:
+            if self._popup is None:
+                return
+            widget = event.widget
+            atual: tk.Misc | None = widget
+            while atual is not None:
+                if atual is self._popup:
+                    return
+                try:
+                    atual = atual.master
+                except (AttributeError, tk.TclError):
+                    break
+            self.fechar()
+
+        def _escapar(_event: tk.Event) -> None:
+            self.fechar()
+
+        for sequencia, handler in (
+            ("<Button-1>", _fora),
+            ("<Button-3>", _fora),
+            ("<Escape>", _escapar),
+        ):
+            try:
+                bind_id = self._raiz.bind(sequencia, handler, add="+")
+            except tk.TclError:
+                continue
+            if bind_id:
+                self._bind_ids.append((sequencia, bind_id))
+
+
 def criar_barra_menu_ctk(
     pai: ctk.CTkBaseClass,
     menus: list[tuple[str, list[EntradaMenuBarra]]],

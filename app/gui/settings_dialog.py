@@ -58,6 +58,9 @@ class SettingsDialog(ctk.CTkToplevel):
         self.minsize(560, 680)
         self.transient(master)
         self.grab_set()
+        from app.gui.janela import agendar_encaixe_dialogo
+
+        agendar_encaixe_dialogo(self)
         self.on_saved = on_saved
         self._fechando = False
         self._testando: set[str] = set()

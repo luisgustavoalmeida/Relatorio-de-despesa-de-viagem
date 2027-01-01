@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import warnings
+from copy import deepcopy
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -63,6 +65,11 @@ _CATEGORIAS_PADRAO: dict[str, int] = {
     "Passagem": 31,
     "Outros": 34,
 }
+
+# Linha do modelo logo abaixo de "Refeições". A linha nova entra aqui no Excel gerado.
+LINHA_REFEICOES_MODELO = 21
+LINHA_DIARIA_GERADA = 22
+_REF_FORMULA = re.compile(r"(\$?[A-Z]{1,3})(\$?)(\d+)")
 
 
 def _parse_iso_date(value: str | None) -> datetime | None:
@@ -212,7 +219,100 @@ def _clear_sample_marks(ws, mapeamento: dict[str, Any]) -> None:
             ws[ref] = None
 
 
-def _fill_rdv_totais(ws, trip: Trip, mapeamento: dict[str, Any]) -> None:
+def _deslocar_linha(linha: int, inserida: bool) -> int:
+    if inserida and int(linha) >= LINHA_DIARIA_GERADA:
+        return int(linha) + 1
+    return int(linha)
+
+
+def _deslocar_celula(celula: str, inserida: bool) -> str:
+    texto = str(celula or "").strip().upper()
+    if not texto or not inserida:
+        return texto
+    col, row = coordinate_from_string(texto)
+    return f"{col}{_deslocar_linha(int(row), True)}"
+
+
+def _deslocar_formula(formula: str, a_partir: int) -> str:
+    def _troca(match: re.Match[str]) -> str:
+        col, cifrao, numero = match.group(1), match.group(2), int(match.group(3))
+        if numero >= a_partir:
+            numero += 1
+        return f"{col}{cifrao}{numero}"
+
+    return _REF_FORMULA.sub(_troca, formula)
+
+
+def _inserir_linha_diaria(ws) -> None:
+    """Acrescenta a linha Diária abaixo de Refeições, sem criar aba nova."""
+    ws.insert_rows(LINHA_DIARIA_GERADA)
+    for row in ws.iter_rows(min_row=1, max_row=ws.max_row, max_col=max(ws.max_column, 12)):
+        for cell in row:
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                cell.value = _deslocar_formula(cell.value, LINHA_DIARIA_GERADA)
+
+    origem = LINHA_REFEICOES_MODELO
+    for col in range(1, 13):
+        src = ws.cell(origem, col)
+        dst = ws.cell(LINHA_DIARIA_GERADA, col)
+        if src.has_style:
+            dst.font = src.font.copy()
+            dst.border = src.border.copy()
+            dst.fill = src.fill.copy()
+            dst.alignment = src.alignment.copy()
+            dst.number_format = src.number_format
+
+    ws.cell(LINHA_DIARIA_GERADA, 4, "Diária")
+    ws.cell(LINHA_DIARIA_GERADA, 8, f'=IF(B{LINHA_DIARIA_GERADA}<>"",G{LINHA_DIARIA_GERADA}*0.1,0)')
+    ws.cell(LINHA_DIARIA_GERADA, 9, f"=SUM(G{LINHA_DIARIA_GERADA},H{LINHA_DIARIA_GERADA})")
+    ws.cell(LINHA_DIARIA_GERADA, 12, f'=IF(CLEAN(A{LINHA_DIARIA_GERADA})="",G{LINHA_DIARIA_GERADA},0)')
+
+    media = ws.cell(LINHA_REFEICOES_MODELO, 11)
+    if isinstance(media.value, str) and media.value.startswith("="):
+        media.value = f"=SUM(I16:I{LINHA_DIARIA_GERADA})/(G3-G2+1)"
+
+    if ws.print_area:
+        ws.print_area = "C1:I62"
+
+
+def _preencher_linha_diaria(ws, trip: Trip) -> None:
+    qtd = trip.quantidade_diarias()
+    total = trip.total_diarias()
+    ws.cell(LINHA_DIARIA_GERADA, 4, "Diária")
+    if qtd:
+        ws.cell(LINHA_DIARIA_GERADA, 5, f"{qtd} diária" + ("s" if qtd != 1 else ""))
+    else:
+        ws.cell(LINHA_DIARIA_GERADA, 5, None)
+    if total:
+        cell = ws.cell(LINHA_DIARIA_GERADA, 7, round(float(total), 2))
+        cell.number_format = "#,##0.00"
+    else:
+        ws.cell(LINHA_DIARIA_GERADA, 7, None)
+
+
+def _mapeamento_apos_linha_diaria(mapeamento: dict[str, Any]) -> dict[str, Any]:
+    mapa = deepcopy(mapeamento)
+    totais = mapa.get("totais_categoria")
+    if isinstance(totais, dict) and isinstance(totais.get("linhas"), dict):
+        totais["linhas"] = {
+            cat: _deslocar_linha(int(linha), True) for cat, linha in totais["linhas"].items()
+        }
+    assinatura = mapa.get("assinatura")
+    if isinstance(assinatura, dict):
+        if assinatura.get("celula_inicio"):
+            assinatura["celula_inicio"] = _deslocar_celula(str(assinatura["celula_inicio"]), True)
+        if assinatura.get("celula_fim"):
+            assinatura["celula_fim"] = _deslocar_celula(str(assinatura["celula_fim"]), True)
+    data_geracao = mapa.get("data_geracao")
+    if isinstance(data_geracao, dict):
+        celulas = data_geracao.get("celulas") or []
+        if isinstance(celulas, str):
+            celulas = [celulas]
+        data_geracao["celulas"] = [_deslocar_celula(str(c), True) for c in celulas]
+    return mapa
+
+
+def _fill_rdv_totais(ws, trip: Trip, mapeamento: dict[str, Any], *, linhas_deslocadas: bool = False) -> None:
     from app.categorias_usuario import mapa_rotulo_custom, mesclar_linhas_excel
 
     totais_cfg = mapeamento.get("totais_categoria") or {}
@@ -226,7 +326,10 @@ def _fill_rdv_totais(ws, trip: Trip, mapeamento: dict[str, Any]) -> None:
     rotulos_custom = mapa_rotulo_custom()
     totais = trip.totais_por_categoria()
 
-    for row in set(int(v) for v in linhas_map.values()):
+    linhas_limpar = set()
+    for linha in linhas_map.values():
+        linhas_limpar.add(_deslocar_linha(int(linha), linhas_deslocadas))
+    for row in linhas_limpar:
         ws[f"{coluna}{row}"] = None
 
     for cat, total in totais.items():
@@ -235,7 +338,7 @@ def _fill_rdv_totais(ws, trip: Trip, mapeamento: dict[str, Any]) -> None:
             row = linhas_map.get(categoria_padrao)
         if row is None:
             continue
-        row = int(row)
+        row = _deslocar_linha(int(row), linhas_deslocadas)
         ref = f"{coluna}{row}"
         atual = ws[ref].value
         try:
@@ -247,7 +350,7 @@ def _fill_rdv_totais(ws, trip: Trip, mapeamento: dict[str, Any]) -> None:
 
         # Região Diversas: escreve o nome da categoria custom ao lado do valor
         if cat in rotulos_custom:
-            ws[rotulos_custom[cat]] = cat
+            ws[_deslocar_celula(rotulos_custom[cat], linhas_deslocadas)] = cat
 
 
 def _fill_rdv_observacoes(wb, trip: Trip, mapeamento: dict[str, Any]) -> None:
@@ -429,7 +532,20 @@ def _add_lancamentos_sheet(wb, trip: Trip) -> None:
     if "Lançamentos" in wb.sheetnames:
         del wb["Lançamentos"]
     ws = wb.create_sheet("Lançamentos")
-    headers = ["Data", "Categoria", "Estabelecimento", "Valor", "Moeda", "Status", "Arquivo", "Confiança", "Fonte"]
+    headers = [
+        "Data",
+        "Categoria",
+        "Estabelecimento",
+        "Valor",
+        "Moeda",
+        "Status",
+        "Arquivo",
+        "Confiança",
+        "Fonte",
+        "Sem nota",
+        "Motivo",
+        "Observações",
+    ]
     for col, h in enumerate(headers, start=1):
         cell = ws.cell(1, col, h)
         cell.font = Font(bold=True)
@@ -446,11 +562,14 @@ def _add_lancamentos_sheet(wb, trip: Trip) -> None:
             valor_cell.number_format = '"R$" #,##0.00'
         ws.cell(i, 5, r.moeda)
         ws.cell(i, 6, r.status.value)
-        ws.cell(i, 7, Path(r.arquivo).name)
+        ws.cell(i, 7, r.rotulo_arquivo())
         ws.cell(i, 8, round(r.confianca, 2))
         ws.cell(i, 9, r.fonte_extracao)
+        ws.cell(i, 10, "Sim" if r.consumo_sem_nota() else "Não")
+        ws.cell(i, 11, r.motivo_sem_nota_texto() if r.consumo_sem_nota() else "")
+        ws.cell(i, 12, r.observacoes or "")
 
-    widths = [12, 24, 32, 14, 8, 12, 28, 10, 12]
+    widths = [12, 24, 32, 14, 8, 12, 28, 10, 12, 10, 32, 36]
     for i, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -477,13 +596,15 @@ def _export_excel_simples(trip: Trip, output_path: Path) -> Path:
         ("Período", f"{trip.inicio_contratual or '—'} a {trip.termino_contratual or '—'}"),
         ("Centro de custo", trip.centro_custo),
         ("Adiantamento", trip.adiantamento if trip.adiantamento is not None else 0),
+        ("Diárias de alimentação", trip.total_diarias()),
+        ("Quantidade de diárias", trip.quantidade_diarias()),
         ("Total geral", trip.total_geral()),
         ("A reembolsar", trip.valor_a_reembolsar()),
     ]
     for i, (label, value) in enumerate(rows_meta, start=3):
         ws_resumo.cell(i, 1, label).font = Font(bold=True)
         cell = ws_resumo.cell(i, 2, value)
-        if label in ("Total geral", "Adiantamento", "A reembolsar") and isinstance(value, (int, float)):
+        if label in ("Total geral", "Adiantamento", "A reembolsar", "Diárias de alimentação") and isinstance(value, (int, float)):
             cell.number_format = '"R$" #,##0.00'
     _add_lancamentos_sheet(wb, trip)
     wb.save(output_path)
@@ -514,10 +635,13 @@ def export_excel(trip: Trip, output_path: Path) -> Path:
     ws = wb[aba_frente]
     _fill_rdv_header(ws, trip, mapeamento)
     _clear_sample_marks(ws, mapeamento)
-    _fill_rdv_totais(ws, trip, mapeamento)
+    _inserir_linha_diaria(ws)
+    mapeamento_gerado = _mapeamento_apos_linha_diaria(mapeamento)
+    _fill_rdv_totais(ws, trip, mapeamento, linhas_deslocadas=True)
+    _preencher_linha_diaria(ws, trip)
     _fill_rdv_observacoes(wb, trip, mapeamento)
-    _fill_rdv_data_geracao(wb, mapeamento)
-    _fill_rdv_assinatura(wb, trip, mapeamento)
+    _fill_rdv_data_geracao(wb, mapeamento_gerado)
+    _fill_rdv_assinatura(wb, trip, mapeamento_gerado)
     _add_lancamentos_sheet(wb, trip)
 
     wb.save(output_path)

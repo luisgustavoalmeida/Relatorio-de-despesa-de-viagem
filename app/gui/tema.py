@@ -454,10 +454,11 @@ def _percorrer_arvore_tema(janela: tk.Misc, visitados: set[int], processar: Any)
         return
     visitados.add(wid)
 
+    # Pais primeiro, para o fundo transparente do filho copiar a cor nova.
+    processar(janela)
+
     for filho in _filhos_para_tema(janela):
         _percorrer_arvore_tema(filho, visitados, processar)
-
-    processar(janela)
 
 
 def forcar_redesenho_tema(janela: tk.Misc, visitados: set[int] | None = None) -> None:

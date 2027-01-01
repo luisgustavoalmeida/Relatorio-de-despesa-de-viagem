@@ -42,14 +42,11 @@ def _carregar_imagem_trabalho(path: Path, rotacao: int = 0) -> Image.Image:
     """Abre imagem (ou 1ª página de PDF) e aplica rotação da nota."""
     suffix = path.suffix.lower()
     if suffix == ".pdf":
-        import pypdfium2 as pdfium
+        from app.ocr.pdfium_doc import documento_pdf
 
-        pdf = pdfium.PdfDocument(str(path))
-        try:
+        with documento_pdf(path) as pdf:
             page = pdf[0]
             img = page.render(scale=2.0).to_pil()
-        finally:
-            pdf.close()
     else:
         img = Image.open(path)
         img.load()
@@ -86,20 +83,79 @@ def caminho_para_comprovante(receipt: Receipt) -> Path:
         except Exception:
             pass
 
-    # Se o registro ainda for PDF, preferir imagem irmã (página separada / recortada)
-    if path.suffix.lower() == ".pdf":
-        for ext in (".png", ".jpg", ".jpeg", ".webp"):
-            alt = path.with_suffix(ext)
-            if alt.exists():
-                return alt
     return path
 
 
 def receipt_to_pdf_bytes(receipt: Receipt) -> bytes:
-    """Converte a versão atual da nota (recortada, se houver) em PDF."""
-    path = caminho_para_comprovante(receipt)
-    img = _carregar_imagem_trabalho(path, receipt.rotacao)
-    return _image_to_pdf_bytes(img)
+    """Converte a versão atual da nota (páginas usadas, recorte e rotação) em PDF."""
+    from app.ocr.paginas_nota import imagens_da_nota
+
+    try:
+        imagens = imagens_da_nota(receipt, scale=2.0, aplicar_rotacao=True)
+    except Exception:
+        path = caminho_para_comprovante(receipt)
+        imagens = [_carregar_imagem_trabalho(path, receipt.rotacao)]
+
+    if not imagens:
+        raise ValueError("Nota sem páginas para exportar.")
+    if len(imagens) == 1:
+        return _image_to_pdf_bytes(imagens[0])
+
+    jpeg_pages: list[bytes] = []
+    for img in imagens:
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        elif img.mode == "L":
+            img = img.convert("RGB")
+        tmp = io.BytesIO()
+        img.save(tmp, format="JPEG", quality=92)
+        jpeg_pages.append(tmp.getvalue())
+    return img2pdf.convert(jpeg_pages)
+
+
+def pdf_declaracao_sem_nota(receipt: Receipt, trip: Trip | None = None) -> bytes:
+    """PDF de declaração quando o consumo não tem foto nem PDF da nota."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    largura, altura = A4
+    y = altura - 64
+    c.setFont("Helvetica-Bold", 14)
+    c.drawString(50, y, "Declaração de consumo sem nota")
+    y -= 28
+    c.setFont("Helvetica", 10)
+    linhas = [
+        "Este consumo foi declarado sem comprovante fiscal anexado.",
+        f"Motivo: {receipt.motivo_sem_nota_texto() or 'Não informado'}",
+        f"Data: {receipt.data or '—'}" + (f"  {receipt.hora}" if receipt.hora else ""),
+        f"Valor: {'' if receipt.valor is None else f'{receipt.valor:.2f}'.replace('.', ',')}",
+        f"Estabelecimento: {receipt.estabelecimento or '—'}",
+        f"Categoria: {receipt.categoria or 'Outros'}",
+    ]
+    if trip is not None:
+        if trip.nome_funcionario:
+            linhas.append(f"Funcionário: {trip.nome_funcionario}")
+        projeto = " · ".join(p for p in (trip.contratante, trip.natureza_servico) if p)
+        if projeto:
+            linhas.append(f"Projeto: {projeto}")
+    obs = (receipt.observacoes or "").strip()
+    if obs:
+        linhas.append(f"Observações: {obs}")
+    for linha in linhas:
+        texto = linha
+        while texto:
+            c.drawString(50, y, texto[:110])
+            texto = texto[110:]
+            y -= 16
+            if y < 64:
+                c.showPage()
+                c.setFont("Helvetica", 10)
+                y = altura - 64
+        y -= 4
+    c.save()
+    return buf.getvalue()
 
 
 def export_receipt_pdfs(trip: Trip, output_dir: Path, config: dict | None = None) -> Path:
@@ -125,8 +181,10 @@ def export_receipt_pdfs(trip: Trip, output_dir: Path, config: dict | None = None
             valor_part = f"{float(r.valor):.2f}".replace(".", "-")
         else:
             valor_part = "sem-valor"
-        est = slugify_filename(r.estabelecimento or Path(r.arquivo).stem, max_len=50)
+        est = slugify_filename(r.estabelecimento or r.rotulo_arquivo(), max_len=50)
         base_nome = f"{data_part}_{valor_part}_{est}"
+        if r.consumo_sem_nota():
+            base_nome = f"{base_nome}_sem-nota"
         dest = pasta / f"{base_nome}.pdf"
         n = 1
         while dest.exists():
@@ -134,14 +192,17 @@ def export_receipt_pdfs(trip: Trip, output_dir: Path, config: dict | None = None
             n += 1
 
         try:
-            pdf_bytes = receipt_to_pdf_bytes(r)
+            if r.consumo_sem_nota():
+                pdf_bytes = pdf_declaracao_sem_nota(r, trip)
+            else:
+                pdf_bytes = receipt_to_pdf_bytes(r)
             dest.write_bytes(pdf_bytes)
         except Exception as e:
             from reportlab.lib.pagesizes import A4
             from reportlab.pdfgen import canvas
 
             c = canvas.Canvas(str(dest), pagesize=A4)
-            c.drawString(50, 800, f"Falha ao converter: {Path(r.arquivo).name}")
+            c.drawString(50, 800, f"Falha ao converter: {r.rotulo_arquivo()}")
             c.drawString(50, 780, str(e)[:100])
             c.save()
 

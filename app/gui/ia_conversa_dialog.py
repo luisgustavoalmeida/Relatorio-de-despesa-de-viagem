@@ -38,6 +38,9 @@ class IaConversaDialog(ctk.CTkToplevel):
         self.minsize(640, 480)
         self.transient(master)
         self.grab_set()
+        from app.gui.janela import agendar_encaixe_dialogo
+
+        agendar_encaixe_dialogo(self)
         self.receipt = receipt
         self._build()
         self.after(50, self._focus)
